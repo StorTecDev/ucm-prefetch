@@ -35,6 +35,10 @@ def normalize_early_config(config: dict[str, Any]) -> dict[str, Any]:
     if not normalized.get("enable_early_prefetch", False):
         return normalized
 
+    mixed = normalized.get("enable_early_mixed_batch", False)
+    if type(mixed) is not bool:
+        raise ValueError("enable_early_mixed_batch must be a boolean")
+
     for name in ("early_prefetch_request_first", "early_ready_priority"):
         value = normalized.get(name, _SCHEDULING_DEFAULTS[name])
         if type(value) is not bool:
@@ -57,6 +61,19 @@ def normalize_early_config(config: dict[str, Any]) -> dict[str, Any]:
             for name, value in _FULL_BLOCK_DEFAULTS.items():
                 store.setdefault(name, value)
             _validate_full_block_dependencies(store)
+    if mixed:
+        stores = normalized.get("ucm_connectors", [])
+        if normalized.get("use_layerwise", True) is not True or len(stores) != 1:
+            raise ValueError("early mixed batch requires one layerwise pipeline")
+        store = stores[0]["ucm_connector_config"]
+        if (
+            store.get("cache_full_block_l1") is not True
+            or store.get("cache_full_block_load") is not True
+            or store.get("cache_load_backend_only", False)
+        ):
+            raise ValueError(
+                "early mixed batch requires protected full-block L1 and load"
+            )
     return normalized
 
 

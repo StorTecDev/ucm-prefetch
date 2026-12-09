@@ -2078,3 +2078,52 @@ TEST(UCCacheEarlyStoreTest, MixedLayerUnknownCompletionRetainsPinsUntilProvenDra
     EXPECT_TRUE(backend.lease.expired());
     EXPECT_EQ(reader.GetState(), UC::CacheStore::TransBuffer::State::FAILED);
 }
+
+
+TEST(UCCacheEarlyStoreTest, MixedLayersUseBackendPackedSizesRatherThanUniformOffsets)
+{
+    class PackedBackend : public Backend {
+    public:
+        size_t FullBlockReadBytes() const override { return 5120; }
+        size_t PackedLayerBytes(size_t layer) const override { return layer == 0 ? 3072 : 2048; }
+    } backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 8192;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, 5120, 5120, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    size_t layer = 0;
+    EXPECT_CALL(backend, Load).Times(2).WillRepeatedly(testing::Invoke(
+        [&](UC::Detail::TaskDesc task) {
+            EXPECT_FALSE(task.fullBlockRead);
+            EXPECT_EQ(task.size(), 1);
+            EXPECT_EQ(task[0].index, layer);
+            std::memset(task[0].addrs[0], int(0x30 + layer), backend.PackedLayerBytes(layer));
+            return UC::Detail::TaskHandle{++layer};
+        }));
+    EXPECT_CALL(backend, Wait).Times(2).WillRepeatedly(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    auto* buffer = manager.GetTransBuffer();
+    auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, block, 0);
+    auto second = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, block, 1);
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(static_cast<std::byte*>(second.Data()) - static_cast<std::byte*>(first.Data()), 3072);
+    ASSERT_TRUE(reservation.batch->Step(3072));
+    ASSERT_TRUE(reservation.batch->Step(0));
+    EXPECT_EQ(reservation.batch->Snapshot().result.l2ReadBytes, 3072);
+    EXPECT_TRUE(first.Ready());
+    EXPECT_FALSE(second.Ready());
+    ASSERT_TRUE(reservation.batch->Step(2048));
+    ASSERT_TRUE(reservation.batch->Step(0).Value().done);
+    EXPECT_EQ(reservation.batch->Snapshot().completedReadBytes, 5120);
+    EXPECT_EQ(*static_cast<unsigned char*>(first.Data()), 0x30);
+    EXPECT_EQ(*static_cast<unsigned char*>(second.Data()), 0x31);
+    early.Release(reservation.handle);
+}

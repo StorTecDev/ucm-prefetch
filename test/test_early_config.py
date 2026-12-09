@@ -196,3 +196,39 @@ def test_disabled_early_keeps_unused_scheduling_options_unchanged(early):
     config = configuration(early)
     config.update(early_prefetch_request_first=True, early_ready_priority=True)
     assert normalize(config) == config
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
+def test_mixed_switch_rejects_non_boolean_values(value):
+    config = configuration(preset=True)
+    config["enable_early_mixed_batch"] = value
+    with pytest.raises(ValueError, match="enable_early_mixed_batch must be a boolean"):
+        normalize(config)
+
+
+def test_mixed_feature_preserves_explicit_policy_and_fills_no_new_defaults():
+    config = configuration(preset=True, cache_dump_capacity_policy="spill")
+    config["enable_early_mixed_batch"] = True
+    result = normalize(config)
+    assert result["enable_early_mixed_batch"] is True
+    assert store_options(result)["cache_dump_capacity_policy"] == "spill"
+    assert result["early_ready_priority"] is False
+    assert "enable_early_mixed_batch" not in normalize(configuration(preset=True))
+
+
+@pytest.mark.parametrize("change", ["direct", "stores", "layers", "backend"])
+def test_mixed_feature_rejects_incompatible_explicit_paths(change):
+    config = configuration(
+        preset=False, cache_full_block_l1=True, cache_full_block_load=True
+    )
+    config["enable_early_mixed_batch"] = True
+    if change == "direct":
+        config["use_layerwise"] = False
+    elif change == "stores":
+        config["ucm_connectors"] = []
+    elif change == "layers":
+        store_options(config)["cache_full_block_l1"] = False
+    else:
+        store_options(config)["cache_load_backend_only"] = True
+    with pytest.raises(ValueError, match="early mixed batch requires"):
+        normalize(config)

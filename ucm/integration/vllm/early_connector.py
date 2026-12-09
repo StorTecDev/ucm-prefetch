@@ -206,7 +206,7 @@ class _EarlyConnectorMixin:
             return None
         with self._early.lock:
             job = self._early.probe(request)
-            if (job is None or job.state != "PENDING" or job.dispatched
+            if (job is None or job.state not in ("PENDING", "READY") or job.dispatched
                     or job.mixed_offer is None or job.mixed_context is not None):
                 return None
             return MixedMatch(self, request, job)

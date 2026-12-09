@@ -319,3 +319,21 @@ def test_direct_or_sharded_consumer_is_rejected(connector, scheduler_factory):
     with pytest.raises(ValueError, match="replicated"):
         scheduler.schedule()
     assert len(scheduler.running) == 0
+
+
+def test_ready_notification_between_passes_keeps_the_same_protected_offer(
+    connector,
+    scheduler_factory,
+):
+    scheduler, _, _ = setup(connector, scheduler_factory)
+    prepare = connector.prepare_mixed_match
+
+    def ready_now(request):
+        job = connector._early.jobs[request.request_id]
+        job.state, job.hit = "READY", job.mixed_offer.hit
+        return prepare(request)
+
+    connector.prepare_mixed_match = ready_now
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"0": 4032, "1": 4032}
+    assert connector._early.jobs["1"].mixed_context.phase is CandidatePhase.ADMITTED

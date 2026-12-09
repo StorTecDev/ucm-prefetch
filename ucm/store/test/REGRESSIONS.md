@@ -211,6 +211,30 @@ The backend expects no additional reads: the existing prefetch owner remains
 responsible for producing data. The ordinary Early transfer regressions run
 alongside it.
 
-This native path is not yet an end-to-end mixed-batch implementation. Candidate
-protocol, protected partial handles and model admission must supply its inputs.
-These tests prove neither device bandwidth nor model-output equivalence.
+The native tests cover one component of the mixed path. Candidate protocol,
+protected partial handles and same-step model admission have separate CPU
+coverage below. These tests prove neither device bandwidth nor model-output
+equivalence.
+
+
+## Early mixed batch (opt-in)
+
+The mixed model scheduler is maintained in UCM and selected using the existing
+`scheduler-cls` interface. It verifies the supported model scheduler method's
+AST digest before enabling same-step supplementation. A changed engine method
+must be reviewed and its adapter revalidated; do not bypass the check. No
+installed engine module is patched. `enable_early_mixed_batch` defaults to off;
+it requires the Early layerwise connector and protected full-block L1/loading.
+
+CPU coverage spans candidate identity and retirement, actual KV admission,
+normal-path equivalence, protected asynchronous H2D, native layer reads and
+POSIX/AIO byte equality. New candidates must fit their complete remaining
+prefill into the same step. A 50% token-fill boundary does not trigger; once
+triggered, supplementation continues within the frozen remaining budgets.
+
+A prepared offer is distinct from full READY. Only unsubmitted producer ranges
+may switch to layer reads. Already accepted whole reads and shared producers
+remain unchanged; completion of one layer never releases the whole block.
+Unknown completion retains its endpoints and lease. The simulation tests do
+not establish accelerator throughput, TTFT, or a lower bound relative to
+layerwise; those require matched model runs.

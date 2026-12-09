@@ -4,7 +4,9 @@
 
 The engine has no hook between normal selection and output construction. The
 adapted method is kept here rather than patching its installation or running a
-second scheduler step, which would advance KV bookkeeping twice.
+second scheduler step, which would advance KV bookkeeping twice. The copied
+scheduler algorithm is modified for UCM candidate admission and covered by
+LICENSE.scheduler; the upstream attribution is retained above.
 """
 
 import ast

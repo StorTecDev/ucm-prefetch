@@ -24,8 +24,17 @@ def admit(budget, index, tokens):
     return candidate
 
 
-@pytest.mark.parametrize("normal,expected", [(0, True), (4032, True), (4095, True),
-                                             (4096, False), (8064, False), (8192, False)])
+@pytest.mark.parametrize(
+    "normal,expected",
+    [
+        (0, True),
+        (4032, True),
+        (4095, True),
+        (4096, False),
+        (8064, False),
+        (8192, False),
+    ],
+)
 def test_trigger_uses_current_token_fill_not_sequence_count(normal, expected):
     assert mixed.MixedBatchBudget(8192, normal, 11).triggered is expected
 
@@ -56,10 +65,17 @@ def test_variable_lengths_and_slots_use_actual_values():
     assert not budget.examine(identity(3), 128)
 
 
-@pytest.mark.parametrize("total,normal,slots,allowed", [
-    (0, 0, 12, True), (8192, 0, 0, True), (8192, 0, 12, False),
-])
-def test_zero_budget_pause_and_sequence_limit_cannot_admit(total, normal, slots, allowed):
+@pytest.mark.parametrize(
+    "total,normal,slots,allowed",
+    [
+        (0, 0, 12, True),
+        (8192, 0, 0, True),
+        (8192, 0, 12, False),
+    ],
+)
+def test_zero_budget_pause_and_sequence_limit_cannot_admit(
+    total, normal, slots, allowed
+):
     budget = mixed.MixedBatchBudget(total, normal, slots, admission_allowed=allowed)
     assert not budget.examine(identity(), 128)
 

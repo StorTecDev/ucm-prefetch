@@ -18,11 +18,18 @@ def fixture(previous=False):
         mixed.CandidateIdentity("key", "attempt", 1), "owner", 2
     )
     job = SimpleNamespace(
-        key="key", attempt="attempt", grant=1, state="PENDING",
-        dispatched=False, expected=None, mixed_offer=offer, mixed_context=None,
+        key="key",
+        attempt="attempt",
+        grant=1,
+        state="PENDING",
+        dispatched=False,
+        expected=None,
+        mixed_offer=offer,
+        mixed_context=None,
     )
     early = SimpleNamespace(
-        lock=threading.RLock(), jobs={request.request_id: job},
+        lock=threading.RLock(),
+        jobs={request.request_id: job},
         valid=lambda actual, query: actual is job and query is request,
     )
     connector = SimpleNamespace(_early=early, requests_meta={})

@@ -15,9 +15,13 @@ class CandidateIdentity:
     grant: int
 
     def __post_init__(self):
-        if not self.key or not self.attempt or type(self.grant) is not int or self.grant <= 0:
+        if (
+            not self.key
+            or not self.attempt
+            or type(self.grant) is not int
+            or self.grant <= 0
+        ):
             raise ValueError("a mixed candidate requires a valid owner generation")
-
 
 
 @dataclass(frozen=True)
@@ -169,10 +173,7 @@ class MixedBatchBudget:
         if identity in self._examined:
             return False
         self._examined.add(identity)
-        if (
-            type(remaining_prefill_tokens) is not int
-            or remaining_prefill_tokens <= 0
-        ):
+        if type(remaining_prefill_tokens) is not int or remaining_prefill_tokens <= 0:
             return False
         if engine_token_limit is not None and (
             type(engine_token_limit) is not int or engine_token_limit < 0

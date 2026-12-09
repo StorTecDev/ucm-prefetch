@@ -20,7 +20,9 @@ class MixedMatch:
         self.job = job
         self.offer = job.mixed_offer
         self.context = MixedCandidateContext(self.offer.identity)
-        self.previous_metadata = connector.requests_meta.get(request.request_id, _MISSING)
+        self.previous_metadata = connector.requests_meta.get(
+            request.request_id, _MISSING
+        )
         self.previous_expected = job.expected
         self.prepared_metadata = _MISSING
         self.external_tokens = None
@@ -35,7 +37,8 @@ class MixedMatch:
             and job.state in ("PENDING", "READY")
             and not job.dispatched
             and job.mixed_offer == self.offer
-            and CandidateIdentity(job.key, job.attempt, job.grant) == self.context.identity
+            and CandidateIdentity(job.key, job.attempt, job.grant)
+            == self.context.identity
         )
 
     def lookup(self, num_computed_tokens):
@@ -47,7 +50,9 @@ class MixedMatch:
                 if not self._valid():
                     return None
                 result = self.connector._get_prepared_matched_tokens(
-                    self.request, num_computed_tokens, self.job,
+                    self.request,
+                    num_computed_tokens,
+                    self.job,
                     protected_hit=self.offer.hit,
                 )
                 self.prepared_metadata = self.connector.requests_meta.get(
@@ -67,11 +72,16 @@ class MixedMatch:
     def commit(self, budget, prefill_tokens):
         """Publish after original KV allocation; never shorten a fitted prefill."""
         with self.connector._early.lock:
-            if (self.finished or not self._valid() or self.job.expected is None
-                    or self.external_tokens is None or self.external_tokens <= 0
-                    or self.prepared_metadata is _MISSING
-                    or self.connector.requests_meta.get(self.request.request_id)
-                    is not self.prepared_metadata):
+            if (
+                self.finished
+                or not self._valid()
+                or self.job.expected is None
+                or self.external_tokens is None
+                or self.external_tokens <= 0
+                or self.prepared_metadata is _MISSING
+                or self.connector.requests_meta.get(self.request.request_id)
+                is not self.prepared_metadata
+            ):
                 raise RuntimeError("mixed match lost its admission proof")
             budget.commit(self.context, prefill_tokens)
             self.job.mixed_context = self.context
@@ -82,12 +92,19 @@ class MixedMatch:
         if self.finished:
             return
         with self.connector._early.lock:
-            current = self.connector.requests_meta.get(self.request.request_id, _MISSING)
-            if self.prepared_metadata is not _MISSING and current is self.prepared_metadata:
+            current = self.connector.requests_meta.get(
+                self.request.request_id, _MISSING
+            )
+            if (
+                self.prepared_metadata is not _MISSING
+                and current is self.prepared_metadata
+            ):
                 if self.previous_metadata is _MISSING:
                     self.connector.requests_meta.pop(self.request.request_id, None)
                 else:
-                    self.connector.requests_meta[self.request.request_id] = self.previous_metadata
+                    self.connector.requests_meta[self.request.request_id] = (
+                        self.previous_metadata
+                    )
             self.job.expected = self.previous_expected
             if self.context.phase is CandidatePhase.SELECTED:
                 self.context.withdraw()

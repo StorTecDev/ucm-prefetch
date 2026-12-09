@@ -45,18 +45,38 @@ _SUPPORTED_SCHEDULE_SHA256 = frozenset(
 )
 
 
+# Ascend replaces the exported class even when balancing is disabled. Only
+# its verified delegation path can use the native scheduling adapter below.
+_SUPPORTED_BALANCE_SCHEDULE_SHA256 = frozenset(
+    {
+        "ec9dff6293fb4303eb81f07168a741f20a3bd18bfbfdcf260f7e5d6920bff336",
+        "b9a09466c5d0ae7647aedebd2e05f8d6701f496a2b8ffc248cf4888b0e3af744",
+    }
+)
+
+
+def _schedule_source_digest(implementation):
+    tree = ast.parse(textwrap.dedent(inspect.getsource(implementation)))
+    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+
 @lru_cache(maxsize=1)
 def _verify_scheduler_source():
-    tree = ast.parse(textwrap.dedent(inspect.getsource(NativeScheduler.schedule)))
-    actual = hashlib.sha256(
-        ast.dump(tree, include_attributes=False).encode()
-    ).hexdigest()
+    implementation = NativeScheduler.schedule
+    actual = _schedule_source_digest(implementation)
+    if (
+        actual in _SUPPORTED_BALANCE_SCHEDULE_SHA256
+        and NativeScheduler.__module__
+        == "vllm_ascend.patch.platform.patch_balance_schedule"
+        and len(NativeScheduler.__bases__) == 1
+    ):
+        implementation = NativeScheduler.__bases__[0].schedule
+        actual = _schedule_source_digest(implementation)
     if actual not in _SUPPORTED_SCHEDULE_SHA256:
         raise RuntimeError(
             "early mixed batch requires the verified scheduler implementation: "
             f"source_sha256={actual}, "
-            f"function={NativeScheduler.schedule.__module__}."
-            f"{NativeScheduler.schedule.__qualname__}"
+            f"function={implementation.__module__}.{implementation.__qualname__}"
         )
 
 
@@ -72,6 +92,10 @@ class EarlyMixedScheduler(NativeScheduler):
         if not enabled:
             return super().schedule(throttle_prefills)
         _verify_scheduler_source()
+        if getattr(self, "_balance_enabled", False):
+            raise ValueError(
+                "early mixed batch requires disabled Ascend balance scheduling"
+            )
         if (
             self.scheduler_config.async_scheduling
             or self.vllm_config.speculative_config is not None

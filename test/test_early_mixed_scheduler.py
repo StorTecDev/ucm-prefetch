@@ -337,3 +337,68 @@ def test_ready_notification_between_passes_keeps_the_same_protected_offer(
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"0": 4032, "1": 4032}
     assert connector._early.jobs["1"].mixed_context.phase is CandidatePhase.ADMITTED
+
+
+@pytest.mark.parametrize("changed_base", [False, True])
+def test_verified_balance_delegate_checks_its_native_base(
+    connector, monkeypatch, changed_base
+):
+    from ucm.integration.vllm import early_mixed_scheduler as module
+
+    original = module.NativeScheduler
+
+    class BalanceDelegate(original):
+        def schedule(self, throttle_prefills=False):
+            if not self._balance_enabled:
+                return super().schedule(throttle_prefills)
+            raise AssertionError("Balance-enabled admission is not supported")
+
+    BalanceDelegate.__module__ = "vllm_ascend.patch.platform.patch_balance_schedule"
+    module._verify_scheduler_source.cache_clear()
+    try:
+        with monkeypatch.context() as scope:
+            scope.setattr(module, "NativeScheduler", BalanceDelegate)
+            scope.setattr(
+                module,
+                "_SUPPORTED_BALANCE_SCHEDULE_SHA256",
+                {module._schedule_source_digest(BalanceDelegate.schedule)},
+            )
+            if changed_base:
+
+                def changed(self, throttle_prefills=False):
+                    return None
+
+                scope.setattr(original, "schedule", changed)
+                with pytest.raises(RuntimeError, match="verified scheduler"):
+                    module._verify_scheduler_source()
+            else:
+                module._verify_scheduler_source()
+    finally:
+        module._verify_scheduler_source.cache_clear()
+
+
+def test_unknown_balance_wrapper_is_not_unwrapped(connector, monkeypatch):
+    from ucm.integration.vllm import early_mixed_scheduler as module
+
+    class UnknownBalance(module.NativeScheduler):
+        def schedule(self, throttle_prefills=False):
+            return super().schedule(throttle_prefills)
+
+    UnknownBalance.__module__ = "vllm_ascend.patch.platform.patch_balance_schedule"
+    module._verify_scheduler_source.cache_clear()
+    try:
+        with monkeypatch.context() as scope:
+            scope.setattr(module, "NativeScheduler", UnknownBalance)
+            with pytest.raises(RuntimeError, match="verified scheduler"):
+                module._verify_scheduler_source()
+    finally:
+        module._verify_scheduler_source.cache_clear()
+
+
+def test_enabled_balance_rejects_before_admission(connector, scheduler_factory):
+    scheduler, _, _ = setup(connector, scheduler_factory)
+    scheduler._balance_enabled = True
+    with pytest.raises(ValueError, match="disabled Ascend balance"):
+        scheduler.schedule()
+    assert not scheduler.running
+    assert connector._early.jobs["1"].mixed_context is None

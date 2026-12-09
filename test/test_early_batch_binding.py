@@ -137,6 +137,12 @@ def test_native_pipeline_batch_keeps_store_alive_and_hands_off_before_release(
     if deferred:
         assert batch.protected_bytes == 0
         assert not batch.activate()["done"]
+    if mixed:
+        assert native.EARLY_MIXED_READ_PROTOCOL_VERSION == 1
+        assert batch.prepare_mixed()
+        assert batch.can_consume_partially
+        assert batch.snapshot()["l2_read_bytes"] == 0
+        batch.use_layer_reads()
     del pipeline
     gc.collect()
     assert ref() is not None  # the capability owns the exact creating pipeline
@@ -150,7 +156,7 @@ def test_native_pipeline_batch_keeps_store_alive_and_hands_off_before_release(
         time.sleep(.001)
     assert progress["done"]
     assert progress["remaining_l2_work"] == 0
-    assert progress["l2_read_shards"] == (1 if block_l1 else shards)
+    assert progress["l2_read_shards"] == (1 if block_l1 and not mixed else shards)
     assert progress["l2_read_bytes"] == shards * shard_bytes
     assert batch.snapshot()["completed_read_bytes"] == shards * shard_bytes
     assert batch.protected_bytes == shards * shard_bytes
@@ -395,3 +401,78 @@ def test_reserved_load_scratch_lifetime_with_repeated_blocks(tmp_path, block_cou
     pipeline.Wait(task)
     expected = source[[block * layers + layer for block, layer in zip(order, layer_ids)]]
     np.testing.assert_array_equal(target, expected)
+
+
+
+def test_mixed_layer_h2d_completes_before_later_layers_are_read(tmp_path):
+    """Real AIO offsets and native views; no device or throughput assertion."""
+    store_dir = Path(native.__file__).resolve().parent.parent
+    layers, block_count, shard_bytes = 3, 2, 4096
+    config = dict(
+        storage_backends=[str(tmp_path)], device_id=0, tensor_size=shard_bytes,
+        shard_size=shard_bytes, block_size=layers * shard_bytes,
+        data_dir_shard_bytes=1, posix_data_trans_concurrency=1,
+        posix_lookup_concurrency=1, posix_io_engine="psync", io_direct=False,
+        store_health={"enabled": False},
+    )
+    blocks = [uuid.uuid4().bytes for _ in range(block_count)]
+    ids = np.frombuffer(b"".join(b for b in blocks for _ in range(layers)), dtype=np.uint8)
+    indexes = array.array("Q", list(range(layers)) * block_count)
+    source = np.arange(block_count * layers * shard_bytes, dtype=np.uint8).reshape(
+        block_count, layers, shard_bytes
+    )
+    source ^= np.arange(block_count * layers, dtype=np.uint8).reshape(block_count, layers, 1)
+    addresses = np.array([[row.ctypes.data] for row in source.reshape(-1, shard_bytes)], dtype=np.uint64)
+    seed = native.PipelineStore()
+    seed.Stack("Posix", str(store_dir / "posix/libposixstore.so"), config)
+    seed.Wait(seed.Dump(ids, indexes, addresses))
+    del seed
+    config.update(posix_io_engine="aio", io_direct=True,
+                  cache_full_block_l1=True, cache_full_block_load=True)
+    pipeline = native.PipelineStore()
+    pipeline.Stack("EarlyPosix", str(store_dir / "posix/libposixstore.so"), config)
+    pipeline.Stack("EarlyCache", str(store_dir / "cache/libcachestore.so"), dict(
+        config, unique_id=uuid.uuid4().hex, cache_buffer_capacity_gb=1,
+        share_buffer_enable=False, cache_load_exclusive_buffer_number=128,
+        waiting_queue_depth=8, running_queue_depth=16, cache_stream_number=1,
+    ))
+    block_ids = np.frombuffer(b"".join(blocks), dtype=np.uint8)
+    reservation = native.EarlyReservePrefix(pipeline, block_ids, True)
+    batch = reservation["batch"]
+    assert not batch.activate()["done"]
+    assert batch.prepare_mixed() and batch.can_consume_partially
+    batch.use_layer_reads()
+    target = np.zeros_like(source)
+    messages = []
+    observer = Consumer("consumer", messages.append, lambda reason: pytest.fail(reason))
+    observer.bind({"request": dict(
+        key="candidate", attempt="attempt", grant=1, expected=blocks,
+        mixed_layer_load=True, protected_hit=block_count,
+    )}, list(range(layers)))
+    route = _ReservedLoad(pipeline)
+    route.reservations = []
+    route.observer = observer
+    for layer in range(layers):
+        destinations = np.array([[target[b, layer].ctypes.data] for b in range(block_count)], dtype=np.uint64)
+        context = load_scope.set(observer.scope(["request"]))
+        try:
+            task = route.Load(block_ids, array.array("Q", [layer] * block_count), destinations)
+        finally:
+            load_scope.reset(context)
+        assert not pipeline.Check(task)
+        batch.step(block_count * shard_bytes)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            progress = batch.step(0)
+            if pipeline.Check(task):
+                break
+            time.sleep(.001)
+        else:
+            pytest.fail("layer read/H2D did not complete")
+        route.Wait(task)
+        np.testing.assert_array_equal(target[:, layer], source[:, layer])
+        assert batch.snapshot()["l2_read_bytes"] == (layer + 1) * block_count * shard_bytes
+        assert progress["done"] is (layer == layers - 1)
+        assert bool(messages) is (layer == layers - 1)
+    assert [message["op"] for message in messages] == ["consumed"]
+    native.EarlyReleaseReservation(pipeline, reservation["handle"])

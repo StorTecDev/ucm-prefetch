@@ -158,6 +158,10 @@ class OwnerWorker:
                         or not set(ticket["expected"]) <= set(job.blocks[:offer.hit])):
                     self.poison("mixed metadata exceeds published protected prefix")
                     self.check()
+                with self.worker.condition:
+                    if not job.cancelled:
+                        job.mixed_selected = True
+                        self.worker.condition.notify_all()
             if job is None and ticket["grant"] <= self.last_grant:
                 retired[request_id] = (ticket["key"], ticket["attempt"])
             else:

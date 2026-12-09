@@ -290,3 +290,67 @@ def test_mixed_metadata_cannot_change_generation_or_downgrade_to_ready(change):
     with pytest.raises(RuntimeError, match="metadata changed"):
         observer.bind({"r": changed}, [0])
     assert faults
+
+
+
+def test_owner_binding_only_signals_layer_plan_and_never_calls_native_inline():
+    worker, protocol, job, part = worker_fixture()
+    part.reservation["batch"].use_layer_reads = Mock()
+    protocol.offer_mixed(job)
+    metadata = SimpleNamespace(early_owners={"request": dict(
+        key=job.key, attempt=job.attempt, owner=job.owner, grant=job.grant,
+        protected_hit=4, expected=blocks(4), mixed_layer_load=True,
+    )})
+    protocol.bind(metadata)
+    assert job.mixed_selected
+    part.reservation["batch"].use_layer_reads.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_existing_data_thread_prepares_and_switches_only_selected_candidates(enabled):
+    worker, protocol, job, part = worker_fixture()
+    protocol.capability["mixed_l1"] = enabled
+    worker.owner_protocol = protocol
+    worker._answer = Mock()
+    worker.preparing = []
+    part.reservation["handle"] = 1
+    native = part.reservation["batch"]
+    events = []
+    native.prepare_mixed = Mock(side_effect=lambda: events.append("prepare") or True)
+    native.use_layer_reads = Mock(side_effect=lambda: events.append("layers"))
+    native.step = Mock(side_effect=lambda available: events.append("step") or dict(
+        done=False, advanced=True, inflight_bytes=0, can_submit=True,
+        remaining_l2_work=4,
+    ))
+    assert early.EarlyWorker._step(worker, job, part, 64)
+    assert events == (["prepare", "step"] if enabled else ["step"])
+    assert not job.mixed_selected
+    if enabled:
+        job.mixed_selected = True
+        assert early.EarlyWorker._step(worker, job, part, 64)
+        assert early.EarlyWorker._step(worker, job, part, 64)
+        assert events == ["prepare", "step", "layers", "step", "step"]
+        native.use_layer_reads.assert_called_once()
+        native.prepare_mixed.assert_called_once()
+    else:
+        native.prepare_mixed.assert_not_called()
+        native.use_layer_reads.assert_not_called()
+    worker._answer.assert_not_called()
+
+
+def test_layer_plan_failure_uses_existing_fence_and_keeps_published_pins():
+    worker, protocol, job, part = worker_fixture()
+    protocol.offer_mixed(job)
+    worker.owner_protocol = protocol
+    worker._answer = protocol.answer
+    worker.preparing = []
+    part.reservation["handle"] = 1
+    part.mixed_prepared = True
+    job.mixed_selected = True
+    native = part.reservation["batch"]
+    native.use_layer_reads = Mock(side_effect=RuntimeError("lost layer plan"))
+    native.step = Mock()
+    assert early.EarlyWorker._step(worker, job, part, 64)
+    assert protocol.fatal
+    native.step.assert_not_called()
+    worker._release.assert_not_called()

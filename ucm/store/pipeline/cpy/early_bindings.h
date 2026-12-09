@@ -80,6 +80,7 @@ void BindOperations(pybind11::module_& module)
     namespace py = pybind11;
     module.attr("EARLY_BLOCK_DUMP_PROTOCOL_VERSION") = 2;
     module.attr("EARLY_MIXED_LOAD_PROTOCOL_VERSION") = 1;
+    module.attr("EARLY_MIXED_READ_PROTOCOL_VERSION") = 1;
     py::register_exception<CapacityRejected>(module, "EarlyCapacityRejected",
                                              module.attr("StoreNotFoundError").ptr());
     module.def("EarlyLookupWithLease", [](Pipeline& pipeline, const py::buffer& ids) {
@@ -160,6 +161,15 @@ void BindOperations(pybind11::module_& module)
         .def_property_readonly("shard_bytes", [](const BoundBatch& b) { return b.batch->shardBytes; })
         .def_property_readonly("protection_limit_bytes", [](const BoundBatch& b) { return b.batch->protectionLimitBytes; })
         .def_property_readonly("protected_bytes", [](const BoundBatch& b) { return b.batch->ProtectedBytes(); })
+        .def("prepare_mixed", [](BoundBatch& b) {
+            py::gil_scoped_release release;
+            return ValueOrThrow<NotFoundError, UnhealthyError>(b.batch->PrepareMixed());
+        })
+        .def("use_layer_reads", [](BoundBatch& b) {
+            py::gil_scoped_release release;
+            auto status = b.batch->UseLayerReads();
+            if (status.Failure()) { throw std::runtime_error(status.ToString()); }
+        })
         .def_property_readonly("can_consume_partially", [](const BoundBatch& b) {
             py::gil_scoped_release release;
             return b.batch->CanConsumePartially();

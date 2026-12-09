@@ -487,6 +487,7 @@ class WorkerJob:
     lookup_count: int = 32
     lookup_paused: bool = False
     mixed_offer: ProtectedCandidateOffer | None = None
+    mixed_selected: bool = False
 
 
 @dataclass(eq=False)
@@ -508,6 +509,8 @@ class WorkerBatch:
     waiting_capacity: bool = False
     wait_epoch: int = 0
     wait_started: float | None = None
+    mixed_prepared: bool = False
+    mixed_layer_plan: bool = False
 
 
 class EarlyWorker:
@@ -1018,6 +1021,14 @@ class EarlyWorker:
         # unfinished native I/O. Error returns have already drained accepted I/O.
         capability = batch.reservation["batch"]
         try:
+            if (self.owner_protocol.capability.get("mixed_l1") and job.deferred
+                    and not batch.mixed_prepared):
+                batch.mixed_prepared = capability.prepare_mixed()
+            if job.mixed_selected and not batch.mixed_layer_plan:
+                # Selection only signals this existing producer thread. Model
+                # metadata binding must not wait for a backend submission lock.
+                capability.use_layer_reads()
+                batch.mixed_layer_plan = True
             if not batch.started:
                 batch.started = True
                 log.info(

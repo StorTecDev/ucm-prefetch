@@ -35,8 +35,13 @@ from vllm.v1.core.sched.scheduler import (
 
 from .early_mixed import MixedBatchBudget
 
-_SUPPORTED_SCHEDULE_SHA256 = (
-    "4d8374e2bd1b939a1384a0700336c3b8f60a1a911d423dd6875fe07f8174331b"
+# Python 3.13 omits empty AST fields that 3.12 includes. Both digests below
+# were verified against the same scheduler source, not different algorithms.
+_SUPPORTED_SCHEDULE_SHA256 = frozenset(
+    {
+        "4d8374e2bd1b939a1384a0700336c3b8f60a1a911d423dd6875fe07f8174331b",
+        "685e19de9915e267f0e8acccc7a9e3e8493ef2c3494a3b27f5b253f709a98ff7",
+    }
 )
 
 
@@ -46,7 +51,7 @@ def _verify_scheduler_source():
     actual = hashlib.sha256(
         ast.dump(tree, include_attributes=False).encode()
     ).hexdigest()
-    if actual != _SUPPORTED_SCHEDULE_SHA256:
+    if actual not in _SUPPORTED_SCHEDULE_SHA256:
         raise RuntimeError(
             "early mixed batch requires the verified scheduler implementation"
         )

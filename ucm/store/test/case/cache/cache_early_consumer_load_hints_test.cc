@@ -227,3 +227,54 @@ TEST_F(UCEarlyConsumerLoadHintsTest, HintsAreBoundToTheirBuffer)
     EXPECT_TRUE(cold.Owner());
     EXPECT_FALSE(cold.Ready());
 }
+
+
+TEST_F(UCEarlyConsumerLoadHintsTest, ProtectedMixedLayerFollowsLiveFullReadWithoutTakingOwnership)
+{
+    auto producer = EarlyBufferPins::Acquire(buffer, Block(1), 0, true);
+    ASSERT_TRUE(producer);
+    auto first = EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0);
+    auto second = EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 1);
+    ASSERT_TRUE(first && second);
+    EXPECT_FALSE(first.Owner() || second.Owner());
+    EXPECT_FALSE(first.Ready() || second.Ready());
+    std::memset(producer.Data(), 0x41, config.blockSize);
+    producer.LayerView(0).MarkReady();
+    EXPECT_TRUE(first.Ready());
+    EXPECT_FALSE(second.Ready());
+    producer.LayerView(1).MarkReady();
+    EXPECT_TRUE(second.Ready());
+    producer = {};
+    first = {};
+    EXPECT_FALSE(EarlyBufferPins::Acquire(buffer, Block(2), 0, true));
+    second = {};
+    EXPECT_TRUE(EarlyBufferPins::Acquire(buffer, Block(2), 0, true));
+}
+
+TEST_F(UCEarlyConsumerLoadHintsTest, ProtectedMixedLookupDoesNotAllocateOrReviveIdleData)
+{
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0));
+    auto producer = Ready();
+    ASSERT_TRUE(producer);
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 2));
+    producer = {};
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0));
+    auto another = EarlyBufferPins::Acquire(buffer, Block(2), 0, true);
+    ASSERT_TRUE(another);
+    EXPECT_TRUE(another.Owner());
+}
+
+TEST_F(UCEarlyConsumerLoadHintsTest, ProtectedMixedLookupRejectsUnwrittenDumpAndFailure)
+{
+    auto writer = EarlyBufferPins::Acquire(buffer, Block(1), 0, false);
+    ASSERT_TRUE(writer);
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0));
+    writer.MarkReady();
+    auto completed = EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0);
+    ASSERT_TRUE(completed);
+    EXPECT_TRUE(completed.Ready());
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 1));
+    writer.MarkFailed(Status::NotFound());
+    EXPECT_EQ(completed.GetState(), TransBuffer::State::FAILED);
+    EXPECT_FALSE(EarlyBufferPins::AcquireProtectedLayer(buffer, Block(1), 0));
+}

@@ -535,10 +535,15 @@ private:
         auto& buffer = *bufferMgr_.GetTransBuffer();
         for (size_t i = 0; i < prepared.desc.size(); ++i) {
             if (prepared.loadHandles[i]) { continue; }
-            if (prepared.desc.mixedLayerLoad) {
-                return Status::InvalidParam("mixed load lacks a protected reservation handle");
-            }
             const auto& shard = prepared.desc[i];
+            if (prepared.desc.mixedLayerLoad) {
+                prepared.loadHandles[i] = EarlyBufferPins::AcquireProtectedLayer(
+                    buffer, shard.owner, shard.index);
+                if (!prepared.loadHandles[i]) {
+                    return Status::InvalidParam("mixed load lacks a live protected source");
+                }
+                continue;
+            }
             prepared.loadHandles[i] = type == TransTask::Type::LOAD
                 ? EarlyBufferPins::AcquireLoad(buffer, shard.owner, shard.index, loadHints_.get())
                 : EarlyBufferPins::Acquire(buffer, shard.owner, shard.index, false);

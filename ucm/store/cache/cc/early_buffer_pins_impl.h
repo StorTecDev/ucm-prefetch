@@ -83,6 +83,43 @@ TransBuffer::Handle EarlyBufferPins::AcquireLoad(TransBuffer& buffer,
     return result;
 }
 
+TransBuffer::Handle EarlyBufferPins::AcquireProtectedLayer(TransBuffer& buffer,
+    const Detail::BlockId& block, size_t shard)
+{
+    if (!buffer.WholeBlock() || buffer.bypassHitOnLoad_ || shard >= buffer.LayerCount()) {
+        return {};
+    }
+    auto& strategy = *buffer.strategy_;
+    const auto bucket = Hash(block, 0);
+    strategy.BucketLock(bucket);
+    auto node = strategy.FirstAt(bucket);
+    TransBuffer::Handle result;
+    while (node != invalidIndex) {
+        auto* meta = strategy.MetaAt(node);
+        if (meta->block == block && meta->shard == 0) {
+            strategy.NodeLock(node);
+            const auto state = meta->state.load(std::memory_order_acquire);
+            const auto layer = strategy.LayerAt(node, shard)->load(std::memory_order_acquire);
+            const bool readable = state == TransBuffer::State::READY ||
+                (state == TransBuffer::State::LOADING && layer != 3 &&
+                 (layer == 2 || strategy.FillAt(node)->mode == BlockFillState::Mode::FullRead));
+            // An idle or incomplete dump is not a promise of future data.
+            // Never allocate, reset a node, or acquire producer ownership here.
+            if (meta->reference != 0 && readable) {
+                ++meta->reference;
+                strategy.MarkAccessed(node);
+                result = TransBuffer::Handle(&buffer, node, false);
+                result.view_ = shard;
+            }
+            strategy.NodeUnlock(node);
+            break;
+        }
+        node = meta->next;
+    }
+    strategy.BucketUnlock(bucket);
+    return result;
+}
+
 Early::Domain EarlyBufferPins::DescribeDomain(TransBuffer& buffer)
 {
     Early::Domain result;

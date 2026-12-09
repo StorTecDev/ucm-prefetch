@@ -26,6 +26,10 @@ public:
     static std::unique_ptr<LoadHints> MakeLoadHints(const TransBuffer& buffer);
     static TransBuffer::Handle AcquireLoad(TransBuffer& buffer, const Detail::BlockId& block,
                                           size_t shard, LoadHints* hints);
+    // Called only with a live mixed-consumer ticket. This acquires a reference,
+    // not capacity or permission to create a new producer.
+    static TransBuffer::Handle AcquireProtectedLayer(TransBuffer& buffer,
+        const Detail::BlockId& block, size_t shard);
     static Batch PinBlocks(TransBuffer& buffer, const Detail::BlockId* blocks,
                            size_t count, size_t shardsPerBlock);
     static void Touch(TransBuffer& buffer, const std::vector<TransBuffer::Handle>& pins);

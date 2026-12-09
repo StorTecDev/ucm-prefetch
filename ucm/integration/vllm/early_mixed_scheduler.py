@@ -82,6 +82,8 @@ class EarlyMixedScheduler(NativeScheduler):
 
     def _schedule_mixed(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        mixed_admitted_count = 0
+        mixed_admitted_tokens = 0
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
@@ -749,6 +751,8 @@ class EarlyMixedScheduler(NativeScheduler):
 
                             if mixed_pass:
                                 selection.commit(mixed_budget, num_new_tokens)
+                                mixed_admitted_count += 1
+                                mixed_admitted_tokens += num_new_tokens
                                 normal_skipped.remove_request(request)
 
                             request = request_queue.pop_request()
@@ -969,4 +973,15 @@ class EarlyMixedScheduler(NativeScheduler):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if mixed_admitted_count:
+            # A configured adapter alone does not prove same-step admission occurred.
+            logger.info(
+                "UCM_MIXED_BATCH step=%d normal_tokens=%d mixed_requests=%d "
+                "mixed_tokens=%d total_tokens=%d",
+                self.current_step,
+                total_num_scheduled_tokens - mixed_admitted_tokens,
+                mixed_admitted_count,
+                mixed_admitted_tokens,
+                total_num_scheduled_tokens,
+            )
         return scheduler_output

@@ -5,7 +5,7 @@ namespace UC::CacheStore {
 class ReservedPrefetch::Batch final : public Early::Batch {
     ReservedPrefetch& owner_;
     std::weak_ptr<Reservation> reservation_;
-    // Only accepted I/O keeps a cancelled reservation alive between Step calls.
+    // Accepted I/O and prepared producers must survive cancellation until drained.
     std::shared_ptr<Reservation> active_;
     const uint64_t handle_;
     mutable std::mutex mutex_;
@@ -19,12 +19,21 @@ class ReservedPrefetch::Batch final : public Early::Batch {
     size_t cursor_{0};
     size_t prefixShards_{0};  // capacity cutoff, kept separate until accepted I/O drains
     std::deque<size_t> waiting_;
+    bool mixedPrepared_{false};
+    bool layerReads_{false};
+    std::vector<bool> preparedOwners_;
+    std::vector<size_t> layerBlocks_;
+    std::vector<size_t> layerBytes_;
+    size_t readLayer_{0}, layerCursor_{0};
+    bool LayerReadsPending() const
+    { return !layerBlocks_.empty() && readLayer_ < layerBytes_.size(); }
     struct Transfer {
         Detail::TaskHandle handle{0};
         std::vector<size_t> owners;
         size_t bytes{0};
         std::shared_ptr<Detail::ReadProgress> progress;
         size_t creditedBytes{0};
+        size_t layer{std::numeric_limits<size_t>::max()};
     };
     std::deque<Transfer> transfers_;
 
@@ -43,19 +52,34 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         }
     }
 
-    void Complete(Reservation& r)
+    void Complete(Reservation& r, size_t index = 0)
     {
-        auto& transfer = transfers_.front();
+        auto& transfer = transfers_[index];
         EarlyStats::Phase phase{stats_->waitMs};
         // Check(true) is followed by native Wait to collect status and resources.
         // On abandonment/error Run/destruction also drains unfinished tasks here.
-        auto status = CompleteEarlyRead(*owner_.backend_, transfer.handle, transfer.owners,
-            [&](size_t index) -> TransBuffer::Handle& { return r.Pin(index, owner_.shardsPerBlock_); });
+        auto status = transfer.layer == std::numeric_limits<size_t>::max()
+            ? CompleteEarlyRead(*owner_.backend_, transfer.handle, transfer.owners,
+                [&](size_t block) -> TransBuffer::Handle& {
+                    return r.Pin(block, owner_.shardsPerBlock_); })
+            : DrainEarlyRead(*owner_.backend_, transfer.handle);
+        size_t completedBlocks = 0;
+        if (transfer.layer != std::numeric_limits<size_t>::max()) {
+            for (auto block : transfer.owners) {
+                auto view = r.Pin(block, 1).LayerView(transfer.layer);
+                if (status.Success()) {
+                    view.MarkReady();
+                    completedBlocks += r.Pin(block, 1).Ready();
+                } else { view.MarkFailed(status); }
+            }
+        }
         if (status.Success()) { progress_.completedReadBytes += transfer.bytes; }
         progress_.inflightBytes -= transfer.bytes - transfer.creditedBytes;
-        progress_.remainingL2Work -= std::min(progress_.remainingL2Work, transfer.owners.size());
+        const auto completedWork = transfer.layer == std::numeric_limits<size_t>::max()
+            ? transfer.owners.size() : completedBlocks;
+        progress_.remainingL2Work -= std::min(progress_.remainingL2Work, completedWork);
         stats_->lastIoNs = EarlyStats::NowNs();
-        transfers_.pop_front();
+        transfers_.erase(transfers_.begin() + index);
         --progress_.pendingReadTasks;
         progress_.advanced = true;
         Fail(status);
@@ -70,7 +94,14 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         size_t newlyReady = 0;
         for (size_t j = 0; j < shards; ++j) {
             auto& pin = r.Pin(cursor_ + j, shards);
-            if (pin) { continue; }
+            if (pin) {
+                const auto index = cursor_ + j;
+                if (!preparedOwners_.empty() && preparedOwners_[index]) {
+                    allocated.push_back(index);
+                    preparedOwners_[index] = false;
+                }
+                continue;
+            }
             ++stats_->shards;
             if (protectionLimitBytes) {
                 const bool leasedCopy = r.lease && r.inL2[cursor_ / shards];
@@ -147,7 +178,19 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         // A slow task at the FIFO head must not hide completed read credit in
         // later tasks. Resource reaping and READY retain their original order.
         for (auto& transfer : transfers_) { ReclaimCredit(transfer); }
-        while (!transfers_.empty()) {
+        if (layerReads_ && !blocking) {
+            for (size_t index = 0; index < transfers_.size();) {
+                auto check = owner_.backend_->Check(transfers_[index].handle);
+                if (!check) {
+                    Fail(check.Error());
+                    progress_.canSubmit = false;
+                    return Early::Progress{progress_};
+                }
+                if (check.Value()) { Complete(*r, index); }
+                else { ++index; }
+            }
+        }
+        while ((!layerReads_ || blocking) && !transfers_.empty()) {
             if (blocking && status_.Success() && !discard_ && progress_.inflightBytes < windowBytes &&
                 cursor_ < prefixShards_) { break; }
             if (!blocking) {
@@ -173,16 +216,37 @@ class ReservedPrefetch::Batch final : public Early::Batch {
             if (status_.Success() && !discard_) {
                 Detail::TaskDesc task;
                 task.brief = "EarlyL2ToL1";
-                task.fullBlockRead = owner_.fullBlockLoad_;
+                task.fullBlockRead = owner_.fullBlockLoad_ && !layerReads_;
                 std::vector<size_t> owners;
                 const size_t total = prefixShards_;
                 const size_t step = owner_.fullBlockLoad_ ? owner_.shardsPerBlock_ : 1;
                 const size_t end = std::min(total, cursor_ + size_t{64} * step);
+                size_t submittedLayer = std::numeric_limits<size_t>::max();
+                size_t partialBytes = 0;
                 // Bound localization per turn as well as submitted bytes. A
                 // previous negative result is never trusted for allocation.
                 {
                 EarlyStats::Phase positioning{stats_->pinMs};
-                while ((!progress_.waitingCapacity || retryCapacity) && cursor_ < end && availableBytes >= shardBytes) {
+                if (layerReads_ && LayerReadsPending()) {
+                    submittedLayer = readLayer_;
+                    const auto bytes = layerBytes_[readLayer_];
+                    const auto limit = std::min(layerBlocks_.size(), layerCursor_ + size_t{64});
+                    while (layerCursor_ < limit && availableBytes >= bytes) {
+                        const auto block = layerBlocks_[layerCursor_];
+                        auto view = r->Pin(block, 1).LayerView(readLayer_);
+                        owners.push_back(block);
+                        task.push_back({r->blocks[block], readLayer_, {view.Data()}});
+                        availableBytes -= bytes;
+                        partialBytes += bytes;
+                        ++layerCursor_;
+                    }
+                    if (layerCursor_ == layerBlocks_.size()) {
+                        layerCursor_ = 0;
+                        ++readLayer_;
+                    }
+                    if (!task.empty()) { progress_.advanced = true; }
+                }
+                while (!layerReads_ && (!progress_.waitingCapacity || retryCapacity) && cursor_ < end && availableBytes >= shardBytes) {
                     if (r->cancelled.load()) { Fail(Status::Error("reserved prefetch cancelled")); break; }
                     if (owner_.fullBlockLoad_) {
                         if (!PrepareFullBlock(*r, task, owners, availableBytes)) { break; }
@@ -237,11 +301,11 @@ class ReservedPrefetch::Batch final : public Early::Batch {
                     // is retained before the backend can start writing to it.
                     const auto readBytes = task.fullBlockRead
                         ? task.size() * owner_.readUnitBytes_
-                        : owners.size() * owner_.shardBytes_;
+                        : layerReads_ ? partialBytes : owners.size() * owner_.shardBytes_;
                     const auto readShards = task.fullBlockRead
                         ? task.size() * owner_.shardsPerBlock_ : owners.size();
                     task.readProgress = std::make_shared<Detail::ReadProgress>();
-                    transfers_.push_back({0, std::move(owners), readBytes, task.readProgress, 0});
+                    transfers_.push_back({0, std::move(owners), readBytes, task.readProgress, 0, submittedLayer});
                     active_ = r;
                     auto& transfer = transfers_.back();
                     if (stats_->firstIoMs < 0) { stats_->firstIoMs = EarlyStats::Milliseconds(stats_->elapsed); }
@@ -287,11 +351,12 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         }
         if (r->cancelled.load()) { Fail(Status::Error("reserved prefetch cancelled")); }
         if (transfers_.empty() && (status_.Failure() || discard_ ||
-            (cursor_ >= prefixShards_ && waiting_.empty()))) {
-            if (status_.Failure()) {
+            (cursor_ >= prefixShards_ && !LayerReadsPending() && waiting_.empty()))) {
+            if (status_.Failure() || (discard_ && !preparedOwners_.empty())) {
+                const auto failed = status_.Failure() ? status_ : Status::Error("mixed producer discarded");
                 for (auto& group : r->groups) {
                     for (auto& pin : group->pins) {
-                        if (pin && pin.Owner() && !pin.Ready()) { pin.MarkFailed(status_); }
+                        if (pin && pin.Owner() && !pin.Ready()) { pin.MarkFailed(failed); }
                     }
                 }
             } else if (!discard_) {
@@ -318,10 +383,11 @@ class ReservedPrefetch::Batch final : public Early::Batch {
             stats_->success = status_.Success();
             stats_.reset();
         }
-        if (transfers_.empty()) { active_.reset(); }
+        if (transfers_.empty() && (preparedOwners_.empty() || progress_.done)) { active_.reset(); }
         progress_.canSubmit = status_.Success() && !discard_ && !progress_.done &&
             (!progress_.waitingCapacity ||
-             EarlyBufferPins::ReleaseEpoch(*owner_.buffer_) != progress_.waitEpoch) && cursor_ < prefixShards_;
+             EarlyBufferPins::ReleaseEpoch(*owner_.buffer_) != progress_.waitEpoch) &&
+            (cursor_ < prefixShards_ || LayerReadsPending());
         if (progress_.done && status_.Failure()) { return status_; }
         return Early::Progress{progress_};
     }
@@ -395,7 +461,7 @@ public:
         std::lock_guard lock(mutex_);
         auto r = reservation_.lock();
         if (!r) { return; }
-        if (!r->deferred || started_ || !transfers_.empty()) {
+        if (!r->deferred || started_ || mixedPrepared_ || !preparedOwners_.empty() || !transfers_.empty()) {
             throw std::runtime_error("cannot defer submitted I/O");
         }
         r->groups.clear();
@@ -408,7 +474,7 @@ public:
     {
         std::lock_guard lock(mutex_);
         auto r = reservation_.lock();
-        if (!r || !r->deferred || activated_ || started_ || count > r->blocks.size()) {
+        if (!r || !r->deferred || activated_ || started_ || mixedPrepared_ || count > r->blocks.size()) {
             throw std::runtime_error("invalid deferred prefix limit");
         }
         r->blocks.resize(count);
@@ -419,6 +485,80 @@ public:
     {
         std::lock_guard lock(mutex_);
         cutoff_ = true;
+    }
+
+    Expected<bool> PrepareMixed() override
+    {
+        std::lock_guard lock(mutex_);
+        auto r = active_ ? active_ : reservation_.lock();
+        if (!owner_.buffer_->WholeBlock() || !owner_.fullBlockLoad_ ||
+            owner_.shardsPerBlock_ != 1 || !protectionLimitBytes || !r || r->cancelled.load() ||
+            status_.Failure() || discard_ || cutoff_ || !healthy_() ||
+            (r->deferred && !activated_) || r->groups.size() != r->blocks.size() ||
+            r->blocks.empty() || !r->lease) { return false; }
+        if (mixedPrepared_ || r->ready) { return true; }
+        if (preparedOwners_.empty()) { preparedOwners_.resize(r->blocks.size(), false); }
+        // Keep newly acquired producers alive even if a later block cannot be
+        // protected. Normal Step will submit them; cancellation must fail/drain
+        // them rather than leave followers waiting on an abandoned producer.
+        active_ = r;
+        for (size_t block = cursor_; block < r->blocks.size(); ++block) {
+            auto& pin = r->Pin(block, 1);
+            if (!pin) {
+                pin = owner_.buffer_->TryGetForPrefetch(r->blocks[block], 0, r->inL2[block]);
+                if (!pin) { return false; }
+                preparedOwners_[block] = pin.Owner() && !pin.Ready();
+            }
+            if (pin.GetState() == TransBuffer::State::FAILED) { return false; }
+        }
+        mixedPrepared_ = true;
+        progress_.waitingCapacity = false;
+        return true;
+    }
+
+    Status UseLayerReads() override
+    {
+        std::lock_guard lock(mutex_);
+        auto r = active_ ? active_ : reservation_.lock();
+        if (!r || (!mixedPrepared_ && !r->ready) || r->cancelled.load() || status_.Failure() ||
+            discard_ || cutoff_ || !healthy_()) {
+            return Status::Error("mixed read plan lacks complete protection");
+        }
+        if (layerReads_ || r->ready || progress_.done) { return Status::OK(); }
+        std::vector<size_t> blocks, bytes;
+        const auto layers = owner_.buffer_->LayerCount();
+        size_t totalBytes = 0;
+        for (size_t layer = 0; layer < layers; ++layer) {
+            auto size = owner_.backend_->PackedLayerBytes(layer);
+            if (!size) { size = owner_.readUnitBytes_ / layers; }
+            bytes.push_back(size);
+            totalBytes += size;
+        }
+        if (!layers || totalBytes != owner_.readUnitBytes_) {
+            return Status::InvalidParam("mixed layer layout does not cover the block");
+        }
+        for (size_t block = cursor_; block < r->blocks.size(); ++block) {
+            if (preparedOwners_[block]) { blocks.push_back(block); }
+        }
+        // No accepted descriptor is cancelled or rebuilt. Only the producer
+        // ranges held here, still outside backend.Load, change submission order.
+        auto waiting = waiting_;
+        size_t newlyReady = 0, coalesced = 0;
+        for (size_t block = cursor_; block < prefixShards_; ++block) {
+            const auto& pin = r->Pin(block, 1);
+            if (preparedOwners_[block]) { continue; }
+            if (!pin.Ready()) { waiting.push_back(block); ++coalesced; }
+            else { ++newlyReady; }
+        }
+        layerBlocks_ = std::move(blocks);
+        layerBytes_ = std::move(bytes);
+        waiting_ = std::move(waiting);
+        for (auto block : layerBlocks_) { preparedOwners_[block] = false; }
+        progress_.result.coalescedShards += coalesced;
+        progress_.remainingL2Work -= std::min(progress_.remainingL2Work, newlyReady);
+        cursor_ = prefixShards_;
+        layerReads_ = true;
+        return Status::OK();
     }
 
     bool CanConsumePartially() const override
@@ -432,9 +572,9 @@ public:
             r->groups.size() != r->blocks.size() || !r->lease) {
             return false;
         }
-        // The unsubmitted suffix may still require capacity. Only an already
-        // protected complete prefix can safely become a consumer dependency.
-        if (!r->ready && cursor_ != r->blocks.size() * owner_.shardsPerBlock_) {
+        // Preparation can protect an unsubmitted suffix, but a logical grant
+        // alone still cannot become a consumer dependency.
+        if (!r->ready && !mixedPrepared_ && cursor_ != r->blocks.size() * owner_.shardsPerBlock_) {
             return false;
         }
         for (const auto& group : r->groups) {

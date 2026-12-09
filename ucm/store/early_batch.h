@@ -44,6 +44,9 @@ public:
     virtual size_t ProtectedBytes() const = 0;
     // A grant or retired I/O credit cannot stand in for this native proof.
     virtual bool CanConsumePartially() const { return false; }
+    // Preparation owns no new admission authority and submits no I/O.
+    virtual Expected<bool> PrepareMixed() { return false; }
+    virtual Status UseLayerReads() { return Status::Error("mixed layer reads unsupported"); }
     // Installed by the existing health wrapper before publication to Python.
     void SetHealthGuard(std::function<bool()> healthy) { healthy_ = std::move(healthy); }
 };

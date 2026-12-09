@@ -1811,3 +1811,270 @@ TEST(UCCacheEarlyStoreTest, MixedProofRejectsGrantedPrefixStillWaitingForCapacit
     EXPECT_FALSE(reservation.batch->Step(0));
     EXPECT_FALSE(reservation.batch->CanConsumePartially());
 }
+
+
+TEST(UCCacheEarlyStoreTest, MixedLayersReuseWholeBlockPinsAndPublishActualLayerCompletion)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 3 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
+    size_t nextLayer = 0;
+    EXPECT_CALL(backend, Load).Times(3).WillRepeatedly(testing::Invoke(
+        [&](UC::Detail::TaskDesc task) {
+            EXPECT_FALSE(task.fullBlockRead);
+            EXPECT_EQ(task.size(), 2);
+            for (size_t block = 0; block < task.size(); ++block) {
+                EXPECT_EQ(task[block].owner, blocks[block]);
+                EXPECT_EQ(task[block].index, nextLayer);
+                std::memset(task[block].addrs[0], int(0x40 + nextLayer), config.shardSize);
+            }
+            return UC::Detail::TaskHandle{++nextLayer};
+        }));
+    EXPECT_CALL(backend, Wait).Times(3).WillRepeatedly(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(blocks.data(), blocks.size(), true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->CanConsumePartially());
+    EXPECT_EQ(reservation.batch->Snapshot().result.l2ReadBytes, 0);
+    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    auto* buffer = manager.GetTransBuffer();
+    auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
+    auto last = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 2);
+    ASSERT_TRUE(first && last);
+    EXPECT_FALSE(first.Ready());
+    EXPECT_FALSE(last.Ready());
+    for (size_t layer = 0; layer < 3; ++layer) {
+        auto submitted = reservation.batch->Step(2 * config.shardSize);
+        ASSERT_TRUE(submitted);
+        EXPECT_FALSE(submitted.Value().done);
+        auto completed = reservation.batch->Step(0);
+        ASSERT_TRUE(completed);
+        EXPECT_EQ(completed.Value().done, layer == 2);
+        EXPECT_TRUE(first.Ready());
+        EXPECT_EQ(last.Ready(), layer == 2);
+        EXPECT_EQ(completed.Value().remainingL2Work, layer == 2 ? 0 : 2);
+    }
+    auto final = reservation.batch->Snapshot();
+    EXPECT_EQ(final.result.l2ReadBytes, 2 * config.blockSize);
+    EXPECT_EQ(final.completedReadBytes, 2 * config.blockSize);
+    EXPECT_EQ(*static_cast<unsigned char*>(first.Data()), 0x40);
+    EXPECT_EQ(*static_cast<unsigned char*>(last.Data()), 0x42);
+    early.Release(reservation.handle);
+}
+
+TEST(UCCacheEarlyStoreTest, MixedLayersDoNotCancelOrDuplicateAcceptedWholeReads)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
+    size_t submitted = 0;
+    bool wholeComplete = false;
+    EXPECT_CALL(backend, Load).Times(3).WillRepeatedly(testing::Invoke(
+        [&](UC::Detail::TaskDesc task) {
+            EXPECT_EQ(task.size(), 1);
+            EXPECT_EQ(task.fullBlockRead, submitted == 0);
+            EXPECT_EQ(task[0].owner, blocks[submitted == 0 ? 0 : 1]);
+            if (submitted) { EXPECT_EQ(task[0].index, submitted - 1); }
+            return UC::Detail::TaskHandle{++submitted};
+        }));
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke(
+        [&](auto handle) { return handle != 1 || wholeComplete; }));
+    EXPECT_CALL(backend, Wait).Times(3).WillRepeatedly(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(blocks.data(), blocks.size(), true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->Step(config.blockSize));
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), blocks[1], 0);
+    ASSERT_TRUE(reservation.batch->Step(config.shardSize));
+    ASSERT_TRUE(reservation.batch->Step(0));
+    EXPECT_TRUE(first.Ready());
+    EXPECT_FALSE(reservation.batch->Snapshot().done);
+    ASSERT_TRUE(reservation.batch->Step(config.shardSize));
+    ASSERT_TRUE(reservation.batch->Step(0));
+    EXPECT_FALSE(reservation.batch->Snapshot().done);
+    wholeComplete = true;
+    ASSERT_TRUE(reservation.batch->Step(0).Value().done);
+    EXPECT_EQ(reservation.batch->Snapshot().result.l2ReadBytes, 2 * config.blockSize);
+    early.Release(reservation.handle);
+}
+
+TEST(UCCacheEarlyStoreTest, MixedPreparedButNotSelectedRetainsWholeReadSubmission)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    EXPECT_CALL(backend, Load).WillOnce(testing::Invoke([](UC::Detail::TaskDesc task) {
+        EXPECT_TRUE(task.fullBlockRead);
+        EXPECT_EQ(task.size(), 1);
+        return UC::Detail::TaskHandle{1};
+    }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->Step(config.blockSize));
+    EXPECT_TRUE(reservation.batch->Step(0).Value().done);
+    early.Release(reservation.handle);
+}
+
+TEST(UCCacheEarlyStoreTest, MixedUnsubmittedCancellationCannotStrandSharedFollowers)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    EXPECT_CALL(backend, Load).Times(0);
+    auto reservation = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    auto follower = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), block, 0);
+    ASSERT_TRUE(follower);
+    early.Release(reservation.handle);
+    EXPECT_FALSE(reservation.batch->Step(0));
+    EXPECT_EQ(follower.GetState(), UC::CacheStore::TransBuffer::State::FAILED);
+    EXPECT_TRUE(backend.lease.expired());
+}
+
+
+TEST(UCCacheEarlyStoreTest, MixedPreparationCapacityRefusalStillAllowsOriginalProgress)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = config.bufferCapacity = 8192;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
+    EXPECT_CALL(backend, Load).WillOnce(testing::Invoke([](UC::Detail::TaskDesc task) {
+        EXPECT_TRUE(task.fullBlockRead);
+        EXPECT_EQ(task.size(), 1);
+        return UC::Detail::TaskHandle{1};
+    }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(blocks.data(), blocks.size(), true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    EXPECT_FALSE(reservation.batch->PrepareMixed().Value());
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+    EXPECT_TRUE(reservation.batch->UseLayerReads().Failure());
+    ASSERT_TRUE(reservation.batch->Step(config.blockSize));
+    auto progress = reservation.batch->Step(0).Value();
+    EXPECT_FALSE(progress.done);
+    EXPECT_EQ(progress.completedReadBytes, config.blockSize);
+    early.Release(reservation.handle);
+    EXPECT_FALSE(reservation.batch->Step(0));
+}
+
+TEST(UCCacheEarlyStoreTest, MixedSharedRangeKeepsOnlyItsOriginalProducer)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillRepeatedly(testing::Invoke(
+        [](const UC::Detail::BlockId*, size_t) { return ssize_t{0}; }));
+    EXPECT_CALL(backend, Load).Times(2).WillRepeatedly(testing::Invoke([](UC::Detail::TaskDesc task) {
+        EXPECT_FALSE(task.fullBlockRead);
+        EXPECT_EQ(task.size(), 1);
+        return UC::Detail::TaskHandle{task[0].index + 1};
+    }));
+    EXPECT_CALL(backend, Wait).Times(2).WillRepeatedly(testing::Return(UC::Status::OK()));
+    auto owner = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(owner.batch->Activate());
+    ASSERT_TRUE(owner.batch->PrepareMixed().Value());
+    auto follower = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(follower.batch->Activate());
+    ASSERT_TRUE(follower.batch->PrepareMixed().Value());
+    ASSERT_TRUE(owner.batch->UseLayerReads().Success());
+    ASSERT_TRUE(follower.batch->UseLayerReads().Success());
+    EXPECT_FALSE(follower.batch->Step(config.blockSize).Value().done);
+    for (size_t layer = 0; layer < 2; ++layer) {
+        ASSERT_TRUE(owner.batch->Step(config.shardSize));
+        ASSERT_TRUE(owner.batch->Step(0));
+        EXPECT_EQ(follower.batch->Step(0).Value().done, layer == 1);
+    }
+    EXPECT_EQ(follower.batch->Snapshot().result.l2ReadBytes, 0);
+    EXPECT_EQ(owner.batch->Snapshot().result.l2ReadBytes, config.blockSize);
+    early.Release(owner.handle);
+    early.Release(follower.handle);
+}
+
+TEST(UCCacheEarlyStoreTest, MixedLayerUnknownCompletionRetainsPinsUntilProvenDrain)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    EXPECT_CALL(backend, Load).WillOnce(testing::Return(UC::Detail::TaskHandle{1}));
+    bool recovered = false;
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke(
+        [&](auto) -> UC::Expected<bool> {
+            if (!recovered) { return UC::Status::Error("unknown completion"); }
+            return true;
+        }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    ASSERT_TRUE(reservation.batch->Step(config.shardSize));
+    auto reader = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), block, 0);
+    ASSERT_TRUE(reader);
+    auto unknown = reservation.batch->Step(0);
+    ASSERT_TRUE(unknown);
+    EXPECT_FALSE(unknown.Value().done);
+    EXPECT_FALSE(reader.Ready());
+    early.Release(reservation.handle);
+    EXPECT_FALSE(backend.lease.expired());
+    recovered = true;
+    EXPECT_FALSE(reservation.batch->Step(0));
+    EXPECT_TRUE(backend.lease.expired());
+    EXPECT_EQ(reader.GetState(), UC::CacheStore::TransBuffer::State::FAILED);
+}

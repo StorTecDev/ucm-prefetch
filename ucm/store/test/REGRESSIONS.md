@@ -198,3 +198,19 @@ Run ctest -R 'HostMemoryConfig|HostRegistrationTest' in the simulation build,
 then the full CTest suite. These CPU checks do not validate an ACL implementation;
 a release-compatible Ascend build also needs ASCEND_SUPPORTS_REGISTER_PIN=ON
 and device validation of mapped registration and transfers.
+
+
+## Mixed-consumer readiness
+
+`UCEarlyMixedTransferTest.*` exercises the opt-in native mixed load path with
+real cache handles and native queues, but CPU device copies. It checks that an
+independent READY request overtakes an unfinished request, the original last
+descriptor cannot complete a parent early, missing/producer-owned handles are
+rejected, and failure or timeout does not poison another producer's source.
+The backend expects no additional reads: the existing prefetch owner remains
+responsible for producing data. The ordinary Early transfer regressions run
+alongside it.
+
+This native path is not yet an end-to-end mixed-batch implementation. Candidate
+protocol, protected partial handles and model admission must supply its inputs.
+These tests prove neither device bandwidth nor model-output equivalence.

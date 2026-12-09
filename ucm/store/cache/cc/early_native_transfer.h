@@ -1,5 +1,6 @@
 #ifndef UCM_EARLY_NATIVE_TRANSFER_H
 #define UCM_EARLY_NATIVE_TRANSFER_H
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <unordered_set>
@@ -15,6 +16,8 @@ struct EarlyNativeTask {
     std::shared_ptr<std::vector<TransBuffer::Handle>> guards;
     std::vector<size_t> owners, followers;
     size_t cursor{0};
+    std::vector<size_t> mixedPending;
+    std::deque<Detail::TaskHandle> mixedCopies;
     struct Read { Detail::TaskHandle id; std::vector<size_t> indices; };
     std::deque<Read> reads;
     std::shared_ptr<ReadLease> lease;
@@ -28,6 +31,21 @@ struct EarlyNativeTask {
     {
         for (size_t i = 0; i < guards->size(); ++i) {
             task.loadHandles[i] = (*guards)[i].WithLifetime(guards);
+        }
+        if (task.desc.mixedLayerLoad) {
+            if (task.type != TransTask::Type::LOAD || guards->size() != task.desc.size()) {
+                Fail(Status::InvalidParam("mixed loads require complete protected handles"));
+                return;
+            }
+            for (size_t i = 0; i < guards->size(); ++i) {
+                const auto& pin = (*guards)[i];
+                if (!pin || (pin.Owner() && !pin.Ready())) {
+                    Fail(Status::InvalidParam("mixed consumers cannot own unfinished reads"));
+                    return;
+                }
+                mixedPending.push_back(i);
+            }
+            return;
         }
         if (task.type == TransTask::Type::LOAD) {
             for (size_t i = 0; i < guards->size(); ++i) {
@@ -60,7 +78,7 @@ class EarlyNativeTransfer final : public Detail::TaskWrapper<EarlyNativeTask, De
     void Dispatch(TaskPtr task, WaiterPtr waiter) override
     {
         waiter->Set(1);
-        if (fullBlockLoad_ && task->task.type == TransTask::Type::LOAD) {
+        if (!task->task.desc.mixedLayerLoad && fullBlockLoad_ && task->task.type == TransTask::Type::LOAD) {
             // LoadQueue expands cold layers into complete L1 blocks. Retain the
             // L2 lease until that queue and its per-layer H2D work have drained.
             if (!task->owners.empty()) {
@@ -74,7 +92,7 @@ class EarlyNativeTransfer final : public Detail::TaskWrapper<EarlyNativeTask, De
             task->followers.clear();
         }
         // The all-READY path still submits immediately, without data queueing.
-        if (task->status.Success() && task->owners.empty() && task->followers.empty()) {
+        if (!task->task.desc.mixedLayerLoad && task->status.Success() && task->owners.empty() && task->followers.empty()) {
             SubmitNative(*task);
         }
         {
@@ -103,8 +121,75 @@ class EarlyNativeTransfer final : public Detail::TaskWrapper<EarlyNativeTask, De
         else { t.submitted = true; }
     }
 
+    bool AdvanceMixed(EarlyNativeTask& t, bool stopping)
+    {
+        if (stopping || failureSet_.Contains(t.id)) { t.Fail(Status::Timeout()); }
+        for (auto it = t.mixedCopies.begin(); it != t.mixedCopies.end();) {
+            auto check = native_.Check(*it);
+            if (!check) {
+                t.Fail(check.Error());
+                t.quarantined = true;
+                return true;
+            }
+            if (!check.Value()) { ++it; continue; }
+            const auto status = native_.Wait(*it);
+            if (status.Failure()) {
+                t.Fail(status);
+                t.quarantined = true;
+            }
+            it = t.mixedCopies.erase(it);
+        }
+        if (t.status.Failure()) { return t.mixedCopies.empty(); }
+        Detail::TaskDesc ready;
+        std::vector<size_t> indices;
+        for (auto index : t.mixedPending) {
+            const auto& pin = (*t.guards)[index];
+            const auto state = pin.GetState();
+            if (state == TransBuffer::State::FAILED) {
+                t.Fail(pin.FailureStatus());
+                break;
+            }
+            if (state != TransBuffer::State::READY) { continue; }
+            ready.push_back(t.task.desc[index]);
+            indices.push_back(index);
+        }
+        if (t.status.Failure()) { return t.mixedCopies.empty(); }
+        if (!ready.empty()) {
+            ready.brief = "EarlyMixedConsumer";
+            TransTask child{TransTask::Type::LOAD, std::move(ready)};
+            child.completion = completion_;
+            child.loadHandles.reserve(indices.size());
+            for (auto index : indices) {
+                child.loadHandles.push_back(t.task.loadHandles[index]);
+            }
+            // Register the receipt before native submission can accept DMA.
+            // The parent retains every endpoint until all children really drain.
+            t.mixedCopies.push_back(child.id);
+            Expected<Detail::TaskHandle> submitted = Status::Error();
+            {
+                std::lock_guard producer(nativeSubmitMutex_);
+                submitted = native_.Submit(std::move(child));
+            }
+            if (!submitted) {
+                t.mixedCopies.pop_back();
+                t.Fail(submitted.Error());
+                return t.mixedCopies.empty();
+            }
+            auto chosen = indices.begin();
+            t.mixedPending.erase(std::remove_if(t.mixedPending.begin(), t.mixedPending.end(),
+                [&](size_t index) {
+                    if (chosen == indices.end() || index != *chosen) { return false; }
+                    ++chosen;
+                    return true;
+                }), t.mixedPending.end());
+        }
+        // Original shard order no longer provides a valid last-shard sentinel.
+        return t.mixedPending.empty() && t.mixedCopies.empty();
+    }
+
     bool Advance(EarlyNativeTask& t, bool stopping)
     {
+        if (t.task.desc.mixedLayerLoad) { return AdvanceMixed(t, stopping); }
         if (stopping || failureSet_.Contains(t.id)) { t.Fail(Status::Timeout()); }
         // Inspect every accepted read: no FIFO dependency between owners.
         for (auto it = t.reads.begin(); it != t.reads.end();) {

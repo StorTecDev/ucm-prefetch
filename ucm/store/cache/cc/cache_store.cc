@@ -535,6 +535,9 @@ private:
         auto& buffer = *bufferMgr_.GetTransBuffer();
         for (size_t i = 0; i < prepared.desc.size(); ++i) {
             if (prepared.loadHandles[i]) { continue; }
+            if (prepared.desc.mixedLayerLoad) {
+                return Status::InvalidParam("mixed load lacks a protected reservation handle");
+            }
             const auto& shard = prepared.desc[i];
             prepared.loadHandles[i] = type == TransTask::Type::LOAD
                 ? EarlyBufferPins::AcquireLoad(buffer, shard.owner, shard.index, loadHints_.get())

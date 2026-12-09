@@ -76,6 +76,9 @@ struct TaskDesc : std::vector<Shard> {
     uintptr_t prerequisiteHandle{0};
     /** Optional worker-local reservations supplying already pinned load data. */
     std::vector<uint64_t> loadReservations;
+    // Mixed consumers supply protected handles; the prefetch owner remains the
+    // only L2 producer even when a layer is not ready at consumer submission.
+    bool mixedLayerLoad{false};
     // Each entry maps a complete file to layer destinations. Null destinations
     // discard already cached/peer-owned slices without overwriting live data.
     // A single non-null address denotes a contiguous complete-file destination.

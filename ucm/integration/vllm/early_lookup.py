@@ -13,6 +13,7 @@ class LookupContext:
     job: object | None
     hbm_hit_hashes: int
     hbm_only: bool = False
+    protected_hit: int | None = None
 
 
 # The native method and the existing Early Store see the same call context.

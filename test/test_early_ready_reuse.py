@@ -695,3 +695,81 @@ def test_capacity_ready_never_recovers_unprotected_suffix_in_native_metadata(con
     assert ticket["protected_hit"] == hit and ticket["capacity_truncated"]
     assert ticket["expected"] == tuple(job.blocks[:hit])
     connector.store.store_.LookupOnPrefix.assert_not_called()
+
+
+
+def prepare_partial_offer(connector, request):
+    from ucm.integration.vllm.early_mixed import CandidateIdentity, ProtectedCandidateOffer
+
+    job = prepare(connector, request, state="PENDING", hit=0)
+    job.owner, job.attempt, job.grant = "owner", "attempt", 1
+    job.mixed_offer = ProtectedCandidateOffer(
+        CandidateIdentity(job.key, job.attempt, job.grant), job.owner, 2
+    )
+    connector.launch_config = {"enable_early_mixed_batch": True}
+    return job
+
+
+def test_partial_offer_is_used_only_by_explicit_layerwise_candidate(connector):
+    from ucm.integration.vllm.early_mixed import MixedBatchBudget
+
+    request = Request()
+    job = prepare_partial_offer(connector, request)
+    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
+    selection = connector.prepare_mixed_match(request)
+    if not connector.use_layerwise:
+        assert selection is None
+        return
+    assert selection is not None
+    budget = MixedBatchBudget(8, 3, 1)
+    with selection:
+        assert selection.lookup(0) == 6
+        assert job.state == "PENDING" and job.hit == 0
+        assert budget.examine(selection.context.identity, 2)
+        selection.commit(budget, 2)
+    ticket = connector._early.owner_metadata({request.request_id: job.key})[request.request_id]
+    assert ticket["mixed_layer_load"] and ticket["protected_hit"] == 2
+    assert ticket["expected"] == tuple(job.blocks)
+    assert connector.requests_meta[request.request_id].token_processed == 6
+    connector.store.store_.LookupOnPrefix.assert_not_called()
+    connector.store.store_.Prefetch.assert_not_called()
+    connector.request_hasher.assert_not_called()
+
+
+def test_unselected_partial_offer_restores_original_pending_metadata(connector):
+    request = Request()
+    job = prepare_partial_offer(connector, request)
+    selection = connector.prepare_mixed_match(request)
+    if selection is None:
+        assert not connector.use_layerwise
+        return
+    with selection:
+        assert selection.lookup(0) == 6
+        assert request.request_id in connector.requests_meta
+    assert request.request_id not in connector.requests_meta
+    assert job.expected is None and job.mixed_context is None
+    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
+    connector._early.control.send.assert_not_called()
+
+
+def test_partial_match_retains_native_hbm_suffix_and_later_ready_mode(connector):
+    from ucm.integration.vllm.early_mixed import CandidatePhase, MixedBatchBudget
+
+    request = Request()
+    job = prepare_partial_offer(connector, request)
+    selection = connector.prepare_mixed_match(request)
+    if selection is None:
+        assert not connector.use_layerwise
+        return
+    budget = MixedBatchBudget(8, 3, 1)
+    with selection:
+        assert selection.lookup(4) == 2
+        assert budget.examine(selection.context.identity, 2)
+        selection.commit(budget, 2)
+    assert job.expected == (job.blocks[1],)
+    job.state, job.hit = "READY", 2
+    ticket = connector._early.owner_metadata({request.request_id: job.key})[request.request_id]
+    assert ticket["mixed_layer_load"]
+    connector._early._cancel(job)
+    assert job.mixed_context.phase is CandidatePhase.RETIRING
+    assert not connector._early.owner_metadata({request.request_id: job.key})

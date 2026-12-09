@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from .early_config import normalize_early_config
 from .early_lookup import LookupContext, current_lookup
+from .early_mixed_match import MixedMatch
 from .early_prefetch import EarlyScheduler, EarlyWorker
 from .ucm_connector import (
     KVConnectorRole,
@@ -177,6 +178,26 @@ class _EarlyConnectorMixin:
             if job.first_pending_ns is None:
                 job.first_pending_ns = time.monotonic_ns()
             return None, False
+        return self._get_prepared_matched_tokens(
+            request, num_computed_tokens, job, hbm_only=hbm_only
+        )
+
+    def prepare_mixed_match(self, request):
+        """Select a protected offer without waiting or publishing model metadata."""
+        if (getattr(self, "launch_config", {}).get("enable_early_mixed_batch") is not True
+                or not self.use_layerwise or self.use_request_async_load
+                or self.cp_world_size != 1):
+            return None
+        with self._early.lock:
+            job = self._early.probe(request)
+            if (job is None or job.state != "PENDING" or job.dispatched
+                    or job.mixed_offer is None or job.mixed_context is not None):
+                return None
+            return MixedMatch(self, request, job)
+
+    def _get_prepared_matched_tokens(
+        self, request, num_computed_tokens, job, *, hbm_only=False, protected_hit=None
+    ):
         started_ns = time.monotonic_ns()
         context = LookupContext(
             self,
@@ -184,6 +205,7 @@ class _EarlyConnectorMixin:
             job,
             num_computed_tokens // self.block_size * self.cp_world_size,
             hbm_only,
+            protected_hit,
         )
         token = current_lookup.set(context)
         try:
@@ -194,7 +216,7 @@ class _EarlyConnectorMixin:
             if (
                 job is not None
                 and job.owner
-                and job.state == "READY"
+                and (job.state == "READY" or protected_hit is not None)
                 and not job.dispatched
             ):
                 meta = self.requests_meta.get(request.request_id)
@@ -239,7 +261,8 @@ class _EarlyConnectorMixin:
     def _prefetch_direct_hit_key_hotness(self, hbm_hit_block_ids, all_hit_block_ids):
         context = self._lookup_context()
         if context is not None and context.job is not None:
-            if context.hbm_only or context.job.state == "READY":
+            if (context.hbm_only or context.job.state == "READY"
+                    or context.protected_hit is not None):
                 return
         return super()._prefetch_direct_hit_key_hotness(
             hbm_hit_block_ids, all_hit_block_ids

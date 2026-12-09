@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 
 from .early_control import Control
 from .early_errors import EarlyLookupUnavailable
-from .early_mixed import CandidateIdentity, ProtectedCandidateOffer
+from .early_mixed import (
+    CandidateIdentity, CandidatePhase, MixedCandidateContext, ProtectedCandidateOffer,
+)
 from .early_ready import ReadyReserve
 from .early_topology import worker_count, worker_rank
 
@@ -42,6 +44,7 @@ class Job:
     match_ns: int = 0
     hbm_tokens: int | None = None
     external_tokens: int | None = None
+    mixed_context: MixedCandidateContext | None = None
     mixed_offer: ProtectedCandidateOffer | None = None
 
 
@@ -287,7 +290,13 @@ class EarlyScheduler:
             time.monotonic_ns(),
         )
 
+    @staticmethod
+    def _retire_mixed(job):
+        if job.mixed_context is not None:
+            job.mixed_context.retire()
+
     def _cancel(self, job):
+        self._retire_mixed(job)
         self.ready_reserve.discard(job)
         job.state = "CANCELLED"
         self.by_key.pop(job.key, None)
@@ -401,7 +410,10 @@ class EarlyScheduler:
             tickets = {}
             for request_id, key in keys.items():
                 job = self.by_key.get(key)
-                if job is not None and job.owner and job.state == "READY":
+                partial = job is not None and job.state in ("PENDING", "READY") and job.mixed_context is not None and (
+                    job.mixed_context.phase in (CandidatePhase.ADMITTED, CandidatePhase.CONSUMING)
+                )
+                if job is not None and job.owner and (job.state == "READY" or partial):
                     if job.expected is None:
                         raise RuntimeError("owner result lacks native consumption plan")
                     tickets[request_id] = dict(
@@ -410,9 +422,11 @@ class EarlyScheduler:
                         owner=job.owner,
                         grant=job.grant,
                         expected=job.expected,
-                        protected_hit=job.hit,
+                        protected_hit=job.mixed_offer.hit if partial else job.hit,
                         capacity_truncated=job.capacity_truncated,
                     )
+                    if partial:
+                        tickets[request_id]["mixed_layer_load"] = True
             return tickets
 
     def finish(self, request, cancelled=False):
@@ -423,6 +437,7 @@ class EarlyScheduler:
                 not isinstance(request, str) and job.request is not request
             ):
                 return
+            self._retire_mixed(job)
             self.ready_reserve.discard(job)
             self.jobs.pop(request_id)
             self.by_key.pop(job.key, None)

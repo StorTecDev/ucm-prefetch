@@ -53,7 +53,10 @@ def _verify_scheduler_source():
     ).hexdigest()
     if actual not in _SUPPORTED_SCHEDULE_SHA256:
         raise RuntimeError(
-            "early mixed batch requires the verified scheduler implementation"
+            "early mixed batch requires the verified scheduler implementation: "
+            f"source_sha256={actual}, "
+            f"function={NativeScheduler.schedule.__module__}."
+            f"{NativeScheduler.schedule.__qualname__}"
         )
 
 

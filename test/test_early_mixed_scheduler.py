@@ -307,7 +307,7 @@ def test_mismatched_scheduler_source_fails_closed(
     module._verify_scheduler_source.cache_clear()
     with monkeypatch.context() as scope:
         scope.setattr(module, "_SUPPORTED_SCHEDULE_SHA256", "different")
-        with pytest.raises(RuntimeError, match="verified scheduler"):
+        with pytest.raises(RuntimeError, match="verified scheduler.*source_sha256="):
             scheduler.schedule()
     module._verify_scheduler_source.cache_clear()
     assert len(scheduler.running) == 0

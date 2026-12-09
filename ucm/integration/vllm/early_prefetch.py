@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from .early_control import Control
 from .early_errors import EarlyLookupUnavailable
+from .early_mixed import CandidateIdentity, ProtectedCandidateOffer
 from .early_ready import ReadyReserve
 from .early_topology import worker_count, worker_rank
 
@@ -41,6 +42,7 @@ class Job:
     match_ns: int = 0
     hbm_tokens: int | None = None
     external_tokens: int | None = None
+    mixed_offer: ProtectedCandidateOffer | None = None
 
 
 class EarlyScheduler:
@@ -240,6 +242,7 @@ class EarlyScheduler:
             if message["grant"] <= job.grant:
                 return
             self.ready_reserve.discard(job)
+            job.mixed_offer = None
             job.owner, job.attempt, job.grant = (
                 message["owner"],
                 message["attempt"],
@@ -250,6 +253,20 @@ class EarlyScheduler:
             message.get("attempt") != job.attempt
             or message.get("grant") != job.grant
         ):
+            return
+        if message["op"] == "mixed_offer":
+            if job.state != "PENDING" or message.get("owner") != job.owner:
+                return
+            offer = ProtectedCandidateOffer(
+                CandidateIdentity(job.key, job.attempt, job.grant),
+                job.owner,
+                message["hit"],
+            )
+            if job.blocks is None or offer.hit > len(job.blocks):
+                raise RuntimeError("mixed offer exceeds the hashed prefix")
+            if job.mixed_offer is not None and job.mixed_offer != offer:
+                raise RuntimeError("mixed offer changed its protected prefix")
+            job.mixed_offer = offer
             return
         self.ready_reserve.discard(job)
         job.hit = message.get("hit", 0)
@@ -454,6 +471,7 @@ class WorkerJob:
     lookup_cursor: int = 0
     lookup_count: int = 32
     lookup_paused: bool = False
+    mixed_offer: ProtectedCandidateOffer | None = None
 
 
 @dataclass(eq=False)
@@ -869,6 +887,9 @@ class EarlyWorker:
     def _truncate(self, job, end, reason="capacity"):
         # Exceptional capacity or an actually missing revalidated L1-only tail.
         # Normal resource waits never call this method.
+        if job.mixed_offer is not None:
+            self.owner_protocol.poison("mixed prefix changed after publication")
+            return
         job.truncate_reason = reason
         if job.lookup_paused:
             job.lookup_paused = False
@@ -909,6 +930,8 @@ class EarlyWorker:
             and all(part.done for part in job.batches)
         ):
             self._answer(job)
+        else:
+            self.owner_protocol.offer_mixed(job)
 
     def ratio(self, job, now):
         # Include draining and eligibility-blocked batches: choosing a tiny
@@ -1073,6 +1096,8 @@ class EarlyWorker:
                         stats,
                     )
                     self._maybe_answer(job)
+                else:
+                    self.owner_protocol.offer_mixed(job)
                 return stats["advanced"]
         except Exception as error:
             with self.condition:

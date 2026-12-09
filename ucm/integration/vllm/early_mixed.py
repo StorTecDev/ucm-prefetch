@@ -19,6 +19,20 @@ class CandidateIdentity:
             raise ValueError("a mixed candidate requires a valid owner generation")
 
 
+
+@dataclass(frozen=True)
+class ProtectedCandidateOffer:
+    """Describe a pinned prefix without claiming that its reads are complete."""
+
+    identity: CandidateIdentity
+    owner: str
+    hit: int
+
+    def __post_init__(self):
+        if not self.owner or type(self.hit) is not int or self.hit <= 0:
+            raise ValueError("a mixed offer requires an owner and a protected prefix")
+
+
 class CandidatePhase(Enum):
     SELECTED = auto()
     ADMITTED = auto()

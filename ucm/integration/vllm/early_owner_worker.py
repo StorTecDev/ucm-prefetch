@@ -3,6 +3,7 @@ import logging
 import time
 
 from .early_consumer import Consumer, LoadConsistency
+from .early_mixed import CandidateIdentity, ProtectedCandidateOffer
 
 log = logging.getLogger(__name__)
 quarantine = []  # Lifetime ends only with the fenced worker process.
@@ -126,9 +127,9 @@ class OwnerWorker:
             if op == "retire":
                 job.release_reason = message.get("reason", "terminal")
                 self.consumer.retire(key, attempt)
-                # Stop prefetch before READY; native consumption cannot have
-                # begun. After READY keep every pin until all consumers quiesce.
-                if job.owner == self.peer and not job.ready:
+                # A published partial offer can already have consumers even
+                # while ordinary whole-request READY is still pending.
+                if job.owner == self.peer and not job.ready and job.mixed_offer is None:
                     self.worker._release(job)
             elif op == "release_owner" and job.owner == self.peer:
                 self.worker._release(job)
@@ -160,10 +161,42 @@ class OwnerWorker:
         with self.consumer.lock:
             self.consumer.requests.update(retired)
 
+    def offer_mixed(self, job):
+        """Publish only while every layer has an independent protected producer.
+
+        The caller holds the worker condition. Publication retains the original
+        reservation until the normal cohort retirement handshake has completed.
+        """
+        if (not self.capability.get("mixed_l1") or self.fatal
+                or job.owner != self.peer or job.cancelled or job.ready
+                or job.mixed_offer is not None or not job.deferred
+                or not job.reserve_done or not job.lookup_finished
+                or job.capacity_end is not None or not job.batches):
+            return
+        if any(not part.eligible or not part.activated or part.activating
+               or part.waiting_capacity or part.discarded
+               or not part.reservation["batch"].can_consume_partially
+               for part in job.batches):
+            return
+        hit = self.worker._hit(job)
+        if not hit:
+            return
+        offer = ProtectedCandidateOffer(
+            CandidateIdentity(job.key, job.attempt, job.grant), self.peer, hit
+        )
+        # Retention precedes enqueue: cancellation may race the control thread,
+        # and a successful local send is not a broker acknowledgement.
+        job.mixed_offer = offer
+        self.send(dict(op="mixed_offer", key=job.key, attempt=job.attempt,
+                       grant=job.grant, hit=hit))
+
     def answer(self, job, error, *, error_code=None):
         if job.cancelled or job.ready:
             return
         if error is not None:
+            if job.mixed_offer is not None:
+                self.poison("mixed producer failed with possible live consumers: " + str(error))
+                return
             self.worker._release(job)
         else:
             job.ready = True

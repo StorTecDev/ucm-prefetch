@@ -17,10 +17,11 @@ import uuid
 from .early_capacity import ExecutionWindow
 from .early_control import BrokerState
 from .early_errors import EarlyLookupUnavailable
+from .early_mixed import CandidateIdentity, ProtectedCandidateOffer
 from .early_topology import worker_count, worker_rank
 
 log = logging.getLogger(__name__)
-VERSION = 13
+VERSION = 14
 
 
 def worker_capability(connector):
@@ -124,6 +125,8 @@ def worker_capability(connector):
                     unique_id=str(connector.unique_id), native=native, layers=layers,
                     task_shards=task_shards, full_block_load=full_block_load, full_block_l1=full_block_l1,
                     writeback_headroom_blocks=writeback_headroom,
+                    mixed_l1=(connector.launch_config.get("enable_early_mixed_batch", False) is True
+                              and full_block_l1 and connector.use_layerwise),
                     max_jobs=int(connector.launch_config.get("early_owner_max_jobs", 4)),
                     max_candidates=int(connector.launch_config.get("early_owner_max_candidate_blocks", 0)),
                     dp=connector._vllm_config.parallel_config.data_parallel_index,
@@ -504,6 +507,36 @@ class OwnerBroker(BrokerState):
             job["execution_pending"].setdefault(index, dict(message, entered_ns=time.monotonic_ns()))
         self.advance_execution(job["domain"])
 
+    def mixed_offer(self, job, message):
+        """Validate protocol predecessors without completing the execution claim."""
+        if job.get("retiring") or job["status"] != "PENDING":
+            return
+        if not all(self.capabilities[p].get("mixed_l1") is True
+                   for p in self.workers(job["dp"])):
+            self.poison("mixed offer without cohort capability")
+            return
+        hit = message.get("hit")
+        claim = job["domain"]["execution"].claims[job["key"]]
+        if (message.get("grant") != job["grant"]
+                or type(hit) is not int or hit <= 0
+                or hit != job.get("storage_hit") or hit != job.get("execution_end")
+                or job["execution_pending"]
+                or not set(job["blocks"][:hit]) <= claim.held):
+            self.poison("mixed offer lacks a complete granted prefix")
+            return
+        offer = ProtectedCandidateOffer(
+            CandidateIdentity(job["key"], job["attempt"], job["grant"]),
+            job["owner"], hit,
+        )
+        previous = job.get("mixed_offer")
+        if previous is not None:
+            if previous != offer:
+                self.poison("mixed offer changed its protected prefix")
+            return
+        job["mixed_offer"] = offer
+        self.send(job["client"], dict(op="mixed_offer", key=job["key"],
+                  attempt=job["attempt"], grant=job["grant"], owner=job["owner"], hit=hit))
+
     def poison(self, reason):
         if self.fenced:
             return
@@ -580,6 +613,9 @@ class OwnerBroker(BrokerState):
             if op in ("execution_request", "lookup_complete") and peer == job["owner"]:
                 self.execution_message(job, message)
                 return
+            if op == "mixed_offer" and peer == job["owner"]:
+                self.mixed_offer(job, message)
+                return
             if op == "owner_answer" and peer == job["owner"] and job["status"] == "PENDING":
                 hit = message.get("hit")
                 valid = (type(hit) is int and 0 <= hit <= len(job["blocks"])
@@ -603,7 +639,8 @@ class OwnerBroker(BrokerState):
                     self.send(job["client"], dict(op="result", key=job["key"], state="READY", hit=message["hit"],
                                                   owner=job["owner"], attempt=job["attempt"], grant=job["grant"],
                                                   capacity_truncated=job["capacity_truncated"]))
-            elif op == "consumed" and job["status"] == "READY":
+            elif op == "consumed" and not job.get("retiring") and (
+                    job["status"] == "READY" or job.get("mixed_offer") is not None):
                 job["consumers"].add(peer)
                 if job["consumers"] == self.workers(job["dp"]):
                     self.retire(job, "all native loads completed")
@@ -641,7 +678,7 @@ class OwnerBroker(BrokerState):
                 self.advance_execution(domain)
                 self._wake_admission()
             return
-        if op in ("owner_answer", "consumed", "quiesced", "owner_drained", "consumer_failed", "worker_retire"):
+        if op in ("mixed_offer", "owner_answer", "consumed", "quiesced", "owner_drained", "consumer_failed", "worker_retire"):
             return
         if op in ("finish", "cancel", "handoff") and job and job["client"] != peer:
             return

@@ -182,6 +182,22 @@ class _EarlyConnectorMixin:
             request, num_computed_tokens, job, hbm_only=hbm_only
         )
 
+    def has_protected_consumption(self, request):
+        """Exclude fallback loads from a task requiring protected native handles."""
+        with self._early.lock:
+            job = self._early.jobs.get(request.request_id)
+            meta = self.requests_meta.get(request.request_id)
+            if (job is None or not self._early.valid(job, request)
+                    or job.state != "READY" or not job.owner or job.grant <= 0
+                    or job.expected is None or meta is None):
+                return False
+            expected = tuple(meta.ucm_block_ids[
+                meta.hbm_hit_block_num * self.cp_world_size:
+                meta.total_hit_block_num * self.cp_world_size
+            ])
+            return (expected == job.expected
+                    and meta.total_hit_block_num * self.cp_world_size <= job.hit)
+
     def prepare_mixed_match(self, request):
         """Select a protected offer without waiting or publishing model metadata."""
         if (getattr(self, "launch_config", {}).get("enable_early_mixed_batch") is not True

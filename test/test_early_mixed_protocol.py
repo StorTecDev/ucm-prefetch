@@ -207,3 +207,86 @@ def test_scheduler_rejects_stale_offer_without_mutating_job(change):
         message[change] = "another"
     scheduler.receive(message)
     assert job.mixed_offer is None
+
+
+
+def test_mixed_native_scope_requires_all_descriptors_to_be_protected():
+    from test_early_owner_protocol import consumer, start_load, ticket
+    observer = consumer.Consumer("w0.1", Mock(), Mock())
+    candidate = dict(ticket(), mixed_layer_load=True, protected_hit=2)
+    observer.bind({"r": candidate}, [0, 1])
+    token = start_load(observer, "r", blocks(2), 0)
+    assert observer.mixed_load(token)
+    observer.complete(token, 1, True)
+    invalid = start_load(observer, "r", blocks(3), 1)
+    with pytest.raises(RuntimeError, match="unprotected"):
+        observer.mixed_load(invalid)
+    observer.rejected(invalid)
+
+
+def test_mixed_and_normal_owned_requests_share_one_native_task_safely():
+    import numpy as np
+    from test_early_owner_protocol import consumer, ticket
+    observer = consumer.Consumer("w0.1", Mock(), Mock())
+    normal = ticket("normal", expected=blocks(4)[2:])
+    candidate = dict(ticket(), mixed_layer_load=True, protected_hit=2)
+    observer.bind({"r": candidate, "normal": normal}, [0, 1])
+    scope = consumer.load_scope.set(observer.scope(["r", "normal"]))
+    try:
+        token = observer.begin(
+            np.frombuffer(b"".join(blocks(4)), dtype=np.uint8),
+            np.zeros(4, dtype=np.uint64),
+        )
+    finally:
+        consumer.load_scope.reset(scope)
+    assert observer.mixed_load(token)
+    observer.complete(token, 1, True)
+    assert all(state["active"] == 0 for state in observer.generations.values())
+
+
+def test_mixed_context_retires_before_drain_and_releases_only_on_forget():
+    from test_early_owner_protocol import consumer, start_load, ticket
+    sent = []
+    observer = consumer.Consumer("w0.1", sent.append, Mock())
+    candidate = dict(ticket(), mixed_layer_load=True, protected_hit=2)
+    observer.bind({"r": candidate}, [0, 1])
+    state = observer.generations[("g", "a-g")]
+    context = state["mixed_context"]
+    token = start_load(observer, "r", blocks(2), 0)
+    assert context.phase is mixed.CandidatePhase.CONSUMING
+    observer.retire("g", "a-g")
+    assert context.phase is mixed.CandidatePhase.RETIRING
+    assert not sent
+    observer.forget("g", "a-g")
+    assert ("g", "a-g") in observer.generations
+    observer.complete(token, 1, True)
+    assert [message["op"] for message in sent] == ["quiesced"]
+    assert context.phase is mixed.CandidatePhase.RETIRING
+    observer.forget("g", "a-g")
+    assert context.phase is mixed.CandidatePhase.RELEASED
+
+
+def test_retired_metadata_cannot_create_a_live_mixed_context():
+    from test_early_owner_protocol import consumer, start_load, ticket
+    observer = consumer.Consumer("w0.1", Mock(), Mock())
+    observer.retire("g", "a-g")
+    observer.bind({"r": dict(ticket(), mixed_layer_load=True, protected_hit=2)}, [0])
+    assert observer.generations[("g", "a-g")].get("mixed_context") is None
+    with pytest.raises(RuntimeError, match="retired"):
+        start_load(observer, "r", blocks(2), 0)
+
+
+@pytest.mark.parametrize("change", ["grant", "mode"])
+def test_mixed_metadata_cannot_change_generation_or_downgrade_to_ready(change):
+    from test_early_owner_protocol import consumer, ticket
+    faults = []
+    observer = consumer.Consumer("w0.1", Mock(), faults.append)
+    candidate = dict(ticket(), mixed_layer_load=True, protected_hit=2)
+    observer.bind({"r": candidate}, [0])
+    changed = dict(candidate)
+    changed["grant" if change == "grant" else "mixed_layer_load"] = (
+        2 if change == "grant" else False
+    )
+    with pytest.raises(RuntimeError, match="metadata changed"):
+        observer.bind({"r": changed}, [0])
+    assert faults

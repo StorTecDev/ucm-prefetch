@@ -148,9 +148,16 @@ class OwnerWorker:
         live, retired = {}, {}
         for request_id, ticket in tickets.items():
             job = self.worker.jobs.get(ticket["key"])
-            if job is not None and (job.attempt != ticket["attempt"] or job.owner != ticket["owner"]):
+            if job is not None and (job.attempt != ticket["attempt"] or job.owner != ticket["owner"]
+                                    or job.grant != ticket["grant"]):
                 self.poison("metadata generation differs from owner grant")
                 self.check()
+            if ticket.get("mixed_layer_load") and job is not None and job.owner == self.peer:
+                offer = job.mixed_offer
+                if (offer is None or ticket.get("protected_hit") != offer.hit
+                        or not set(ticket["expected"]) <= set(job.blocks[:offer.hit])):
+                    self.poison("mixed metadata exceeds published protected prefix")
+                    self.check()
             if job is None and ticket["grant"] <= self.last_grant:
                 retired[request_id] = (ticket["key"], ticket["attempt"])
             else:

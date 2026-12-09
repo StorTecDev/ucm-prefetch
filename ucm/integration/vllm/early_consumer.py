@@ -5,6 +5,8 @@ import os
 import threading
 import time
 
+from .early_mixed import CandidateIdentity, MixedCandidateContext
+
 log = logging.getLogger(__name__)
 load_scope = ContextVar("ucm_owner_load_scope", default=())
 
@@ -54,6 +56,23 @@ class Consumer:
                 elif state["plan"] != plan and state["expected"] != set(plan):
                     self.poison("generation changed its native consumption plan")
                     raise RuntimeError("owner consumption plan changed")
+                partial = ticket.get("mixed_layer_load", False)
+                context = state.get("mixed_context")
+                if context is not None:
+                    if not partial or context.identity != CandidateIdentity(
+                        ticket["key"], ticket["attempt"], ticket["grant"]
+                    ):
+                        self.poison("mixed consumer generation or mode changed")
+                        raise RuntimeError("mixed consumer metadata changed")
+                elif partial and not state["stopped"]:
+                    if (type(ticket.get("protected_hit")) is not int
+                            or ticket["protected_hit"] < len(state["expected"])):
+                        raise RuntimeError("mixed consumer lacks protected prefix coverage")
+                    context = MixedCandidateContext(
+                        CandidateIdentity(ticket["key"], ticket["attempt"], ticket["grant"])
+                    )
+                    context.admit()
+                    state["mixed_context"] = context
                 self._notify(state)
 
     def scope(self, request_ids):
@@ -75,6 +94,10 @@ class Consumer:
             if len(raw) != len(shards) * 16:
                 raise ValueError("native block identity width mismatch")
             ranges, matched = self._load_ranges(identities, raw, shards)
+            for identity in identities:
+                context = self.generations[identity].get("mixed_context")
+                if context is not None:
+                    context.begin(context.identity)
             self.serial += 1
             token = self.serial
             self.tasks[token] = (identities, ranges, time.monotonic_ns(), matched)
@@ -116,6 +139,24 @@ class Consumer:
             }
             for identity in identities
         }
+
+    def mixed_load(self, token):
+        """Require protected coverage for every descriptor of a mixed native task."""
+        with self.lock:
+            identities, ranges, _, matched = self.tasks[token]
+            if not any(self.generations[identity].get("mixed_context") is not None
+                       for identity in identities):
+                return False
+            for layer, blocks in ranges.items():
+                covered = set().union(*(
+                    by_layer.get(layer, ()) for by_layer in matched.values()
+                ))
+                if covered != blocks or any(
+                    layer not in self.generations[identity]["layers"]
+                    for identity in identities if matched[identity].get(layer)
+                ):
+                    raise RuntimeError("mixed native task includes unprotected data")
+            return True
 
     def check_task(self, operation, shards):
         with self.lock:
@@ -224,6 +265,9 @@ class Consumer:
                 plan=None, remaining=None, completed={}, active=0, stopped=False,
                 consumed=False, quiesced=False))
             state["stopped"] = True
+            context = state.get("mixed_context")
+            if context is not None:
+                context.retire()
             self._notify(state)
 
     def forget(self, key, attempt):
@@ -231,6 +275,9 @@ class Consumer:
             state = self.generations.get((key, attempt))
             if state and state["quiesced"] and not state["active"]:
                 # Worker grant watermark rejects retired metadata before bind.
+                context = state.get("mixed_context")
+                if context is not None:
+                    context.release(producers_drained=True, consumers_quiesced=True)
                 del self.generations[(key, attempt)]
                 self.requests = {r: identity for r, identity in self.requests.items()
                                  if identity != (key, attempt)}

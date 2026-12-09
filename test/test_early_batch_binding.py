@@ -82,9 +82,13 @@ def test_deferred_health_rejection_is_typed_and_release_events_survive(tmp_path)
     native.EarlyReleaseReservation(pipeline, reservation["handle"])
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("block_l1", [False, True])
-def test_native_pipeline_batch_keeps_store_alive_and_hands_off_before_release(tmp_path, deferred, block_l1):
+@pytest.mark.parametrize("deferred,block_l1,mixed", [
+    (False, False, False), (True, False, False),
+    (False, True, False), (True, True, False), (True, True, True),
+])
+def test_native_pipeline_batch_keeps_store_alive_and_hands_off_before_release(
+    tmp_path, deferred, block_l1, mixed
+):
     store_dir = Path(native.__file__).resolve().parent.parent
     shard_bytes, shards = 4096, 128
     config = dict(storage_backends=[str(tmp_path)], device_id=0,
@@ -166,9 +170,15 @@ def test_native_pipeline_batch_keeps_store_alive_and_hands_off_before_release(tm
     destinations = np.array([[row.ctypes.data] for row in target], dtype=np.uint64)
     messages = []
     observer = Consumer("w0.1", messages.append, lambda reason: (_ for _ in ()).throw(AssertionError(reason)))
-    observer.bind({"request": dict(key="generation", attempt="attempt", expected=[block])}, list(range(shards)))
+    ticket = dict(key="generation", attempt="attempt", expected=[block])
+    if mixed:
+        assert batch.can_consume_partially
+        ticket.update(grant=1, mixed_layer_load=True, protected_hit=1)
+    observer.bind({"request": ticket}, list(range(shards)))
     route = _ReservedLoad(ref())
-    route.reservations, route.observer = [cold["handle"]], observer
+    # Non-owner ranks have no local reservation, only the live shared producer.
+    route.reservations = [] if mixed else [cold["handle"]]
+    route.observer = observer
     context = load_scope.set(observer.scope(["request"]))
     try:
         task = route.Load(ids, indexes, destinations)

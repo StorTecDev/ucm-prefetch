@@ -79,6 +79,7 @@ void BindOperations(pybind11::module_& module)
 {
     namespace py = pybind11;
     module.attr("EARLY_BLOCK_DUMP_PROTOCOL_VERSION") = 2;
+    module.attr("EARLY_MIXED_LOAD_PROTOCOL_VERSION") = 1;
     py::register_exception<CapacityRejected>(module, "EarlyCapacityRejected",
                                              module.attr("StoreNotFoundError").ptr());
     module.def("EarlyLookupWithLease", [](Pipeline& pipeline, const py::buffer& ids) {
@@ -204,10 +205,11 @@ void BindOperations(pybind11::module_& module)
         });
     module.def("EarlyLoad", [](Pipeline& pipeline, const py::buffer& ids,
                                 const py::buffer& indexes, const py::buffer& addrs,
-                                std::vector<uint64_t> reservations) {
+                                std::vector<uint64_t> reservations, bool mixedLayerLoad) {
         auto task = LoadBinding::Describe<Pipeline>(ids, indexes, addrs);
         task.loadReservations = std::move(reservations);
         task.brief = "EarlyConsumer";
+        task.mixedLayerLoad = mixedLayerLoad;
         auto* store = reinterpret_cast<StoreV1*>(pipeline.Self());
         py::gil_scoped_release release;
         auto result = store->Load(std::move(task));
@@ -217,7 +219,7 @@ void BindOperations(pybind11::module_& module)
         return ValueOrThrow<NotFoundError, UnhealthyError>(std::move(result));
     }, py::arg("pipeline"), py::arg("ids").noconvert(),
        py::arg("indexes").noconvert(), py::arg("addrs").noconvert(),
-       py::arg("reservations"));
+       py::arg("reservations"), py::arg("mixed_layer_load") = false);
 
     module.def("EarlyDump", [](Pipeline& pipeline, const py::buffer& ids,
                                 const py::buffer& indexes, const py::buffer& addrs,

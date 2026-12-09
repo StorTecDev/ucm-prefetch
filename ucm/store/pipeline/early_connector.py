@@ -28,7 +28,16 @@ class _ReservedLoad:
         reservations = self.reservations
         receipt = self.observer.begin(ids, indexes) if self.observer else None
         try:
-            task = ucmpipelinestore.EarlyLoad(self.pipeline, ids, indexes, addrs, reservations)
+            if receipt is not None and self.observer.mixed_load(receipt):
+                if getattr(ucmpipelinestore, "EARLY_MIXED_LOAD_PROTOCOL_VERSION", None) != 1:
+                    raise RuntimeError("mixed native bindings are missing; rebuild UCM")
+                task = ucmpipelinestore.EarlyLoad(
+                    self.pipeline, ids, indexes, addrs, reservations, True
+                )
+            else:
+                task = ucmpipelinestore.EarlyLoad(
+                    self.pipeline, ids, indexes, addrs, reservations
+                )
             if receipt is not None:
                 self.receipts[task] = receipt
                 self.observer.submitted(receipt, task)

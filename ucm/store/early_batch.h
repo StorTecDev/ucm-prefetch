@@ -42,6 +42,8 @@ public:
     virtual void Discard() = 0;  // stop new suffix I/O; Step still collects submitted I/O
     virtual Expected<PrefetchResult> Run() = 0;
     virtual size_t ProtectedBytes() const = 0;
+    // A grant or retired I/O credit cannot stand in for this native proof.
+    virtual bool CanConsumePartially() const { return false; }
     // Installed by the existing health wrapper before publication to Python.
     void SetHealthGuard(std::function<bool()> healthy) { healthy_ = std::move(healthy); }
 };

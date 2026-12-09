@@ -159,6 +159,10 @@ void BindOperations(pybind11::module_& module)
         .def_property_readonly("shard_bytes", [](const BoundBatch& b) { return b.batch->shardBytes; })
         .def_property_readonly("protection_limit_bytes", [](const BoundBatch& b) { return b.batch->protectionLimitBytes; })
         .def_property_readonly("protected_bytes", [](const BoundBatch& b) { return b.batch->ProtectedBytes(); })
+        .def_property_readonly("can_consume_partially", [](const BoundBatch& b) {
+            py::gil_scoped_release release;
+            return b.batch->CanConsumePartially();
+        })
         .def("discard", [](BoundBatch& b) {
             py::gil_scoped_release release;
             b.batch->Discard();

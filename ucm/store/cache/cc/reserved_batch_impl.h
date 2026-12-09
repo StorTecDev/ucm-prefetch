@@ -421,6 +421,31 @@ public:
         cutoff_ = true;
     }
 
+    bool CanConsumePartially() const override
+    {
+        std::lock_guard lock(mutex_);
+        auto r = active_ ? active_ : reservation_.lock();
+        if (!owner_.buffer_->WholeBlock() || !owner_.fullBlockLoad_ || !r ||
+            r->cancelled.load() || status_.Failure() || discard_ || cutoff_ ||
+            progress_.waitingCapacity || progress_.result.capacityTruncated ||
+            !healthy_() || (r->deferred && !activated_) || r->blocks.empty() ||
+            r->groups.size() != r->blocks.size() || !r->lease) {
+            return false;
+        }
+        // The unsubmitted suffix may still require capacity. Only an already
+        // protected complete prefix can safely become a consumer dependency.
+        if (!r->ready && cursor_ != r->blocks.size() * owner_.shardsPerBlock_) {
+            return false;
+        }
+        for (const auto& group : r->groups) {
+            if (group->pins.size() != owner_.shardsPerBlock_) { return false; }
+            for (const auto& pin : group->pins) {
+                if (!pin || pin.GetState() == TransBuffer::State::FAILED) { return false; }
+            }
+        }
+        return true;
+    }
+
     size_t ProtectedBytes() const override
     {
         std::lock_guard lock(mutex_);

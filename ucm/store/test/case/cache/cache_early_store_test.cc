@@ -1732,3 +1732,82 @@ TEST(UCCacheEarlyStoreTest, NativeTaskAliasesRetainReleasedReservationPins)
     submitted = {};
     EXPECT_TRUE(UC::CacheStore::EarlyBufferPins::Acquire(*buffer, replacement, 0, true));
 }
+
+
+TEST(UCCacheEarlyStoreTest, MixedProofRequiresActualPinsButNotWholeReadCompletion)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 8192;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    bool completed = false;
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    EXPECT_CALL(backend, Load).WillOnce(testing::Invoke([&](UC::Detail::TaskDesc task) {
+        EXPECT_TRUE(task.fullBlockRead);
+        EXPECT_EQ(task.size(), 1);
+        std::memset(task[0].addrs[0], 0x41, config.blockSize);
+        return UC::Detail::TaskHandle{1};
+    }));
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke([&](auto) { return completed; }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reserved = early.Reserve(&block, 1, true);
+    ASSERT_TRUE(reserved);
+    auto reservation = reserved.Value();
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+    ASSERT_TRUE(reservation.batch->Activate());
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+    auto progress = reservation.batch->Step(reservation.batch->windowBytes);
+    ASSERT_TRUE(progress);
+    EXPECT_FALSE(progress.Value().done);
+    EXPECT_TRUE(reservation.batch->CanConsumePartially());
+    auto reader = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), block, 1);
+    ASSERT_TRUE(reader);
+    EXPECT_FALSE(reader.Ready());
+    EXPECT_FALSE(reader.Owner());
+    UC::Detail::TaskDesc normal{{block, 1, {nullptr}}};
+    normal.loadReservations = {reservation.handle};
+    EXPECT_TRUE(early.LoadHandles(normal).empty());
+    completed = true;
+    ASSERT_TRUE(reservation.batch->Step(0).Value().done);
+    EXPECT_TRUE(reader.Ready());
+    early.Release(reservation.handle);
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+    EXPECT_EQ(*static_cast<unsigned char*>(reader.Data()), 0x41);
+}
+
+TEST(UCCacheEarlyStoreTest, MixedProofRejectsGrantedPrefixStillWaitingForCapacity)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = config.bufferCapacity = 8192;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    bool completed = false;
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
+    EXPECT_CALL(backend, Load).WillOnce(testing::Return(UC::Detail::TaskHandle{1}));
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke([&](auto) { return completed; }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reserved = early.Reserve(blocks.data(), blocks.size(), true);
+    ASSERT_TRUE(reserved);
+    auto reservation = reserved.Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    auto progress = reservation.batch->Step(reservation.batch->windowBytes);
+    ASSERT_TRUE(progress);
+    EXPECT_TRUE(progress.Value().waitingCapacity);
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+    early.Release(reservation.handle);
+    completed = true;
+    EXPECT_FALSE(reservation.batch->Step(0));
+    EXPECT_FALSE(reservation.batch->CanConsumePartially());
+}

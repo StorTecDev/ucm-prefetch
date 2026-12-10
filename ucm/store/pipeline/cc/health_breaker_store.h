@@ -77,6 +77,12 @@ public:
         if (!Enabled()) { return Status::StoreUnhealthy(); }
         return store_->AcquireReadLease(blocks, num);
     }
+    Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
+        const std::vector<Detail::TaskHandle>& handles) override
+    {
+        if (!Enabled()) { return Status::StoreUnhealthy(); }
+        return store_->ReplanQueuedReads(handles);
+    }
     Expected<PrefixReservation> ReservePrefix(const Detail::BlockId* blocks, size_t num) override
     {
         if (!Enabled()) { return Status::StoreUnhealthy(); }

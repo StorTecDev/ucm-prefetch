@@ -119,6 +119,12 @@ public:
         return PosixFile{layout->DataFilePath(block, true)}.Rename(
             layout->DataFilePath(block, false));
     }
+    Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
+        const std::vector<Detail::TaskHandle>& handles) override
+    {
+        if (!SupportsFullBlockRead()) { return std::vector<Detail::QueuedLayerRead>{}; }
+        return transMgr_.ReplanQueuedReads(handles);
+    }
     size_t FullBlockReadBytes() const override { return diskBlockBytes_; }
     size_t PackedLayerBytes(size_t index) const override
     { return index < packedLayerBytes_.size() ? packedLayerBytes_[index] : 0; }

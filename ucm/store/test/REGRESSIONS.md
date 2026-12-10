@@ -236,9 +236,9 @@ POSIX/AIO byte equality. New candidates must fit their complete remaining
 prefill into the same step. A 50% token-fill boundary does not trigger; once
 triggered, supplementation continues within the frozen remaining budgets.
 
-A prepared offer is distinct from full READY. Only unsubmitted producer ranges
-may switch to layer reads. Already accepted whole reads and shared producers
-remain unchanged; completion of one layer never releases the whole block.
+A prepared offer is distinct from full READY. Producer ranges may switch before submission or after atomic ownership of a
+still-queued backend read. Already dequeued/in-flight whole reads and shared
+producer identity remain unchanged; completion of one layer never releases the whole block.
 Unknown completion retains its endpoints and lease. The simulation tests do
 not establish accelerator throughput, TTFT, or a lower bound relative to
 layerwise; those require matched model runs.
@@ -251,3 +251,10 @@ dequeued read remains the sole producer, while queued replacements inherit one
 parent completion obligation. Tests cover layer-major order, unaffected read
 order, invalid/duplicate plans, repeated claims, writes, and cancellation races.
 The primitive alone does not enable early layer consumption or prove throughput.
+
+Queued-layer integration additionally verifies real AIO byte equality with
+non-uniform layers, first-layer availability before parent completion, repeated
+claims, cancellation drain and short reads. Cache integration verifies shared
+protected layer visibility without releasing the parent lease. Completion
+progress is allocated only for explicitly selected mixed plans, never treated
+as permission to bypass parent Check/Wait.

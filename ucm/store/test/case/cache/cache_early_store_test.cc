@@ -2127,3 +2127,68 @@ TEST(UCCacheEarlyStoreTest, MixedLayersUseBackendPackedSizesRatherThanUniformOff
     EXPECT_EQ(*static_cast<unsigned char*>(second.Data()), 0x31);
     early.Release(reservation.handle);
 }
+
+TEST(UCCacheEarlyStoreTest, QueuedLayersPublishProtectedDataWithoutCompletingParent)
+{
+    class ReplanningBackend : public Backend {
+    public:
+        std::shared_ptr<UC::Detail::LayerReadProgress> layers =
+            std::make_shared<UC::Detail::LayerReadProgress>(2, 3);
+        UC::Expected<std::vector<UC::Detail::QueuedLayerRead>> ReplanQueuedReads(
+            const std::vector<UC::Detail::TaskHandle>& handles) override
+        {
+            EXPECT_EQ(handles, (std::vector<UC::Detail::TaskHandle>{1}));
+            layers->claimed = {true, true};
+            return std::vector<UC::Detail::QueuedLayerRead>{{1, layers}};
+        }
+    } backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 3 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
+    UC::Detail::TaskDesc submitted;
+    bool parentComplete = false;
+    EXPECT_CALL(backend, Load).WillOnce(testing::Invoke([&](UC::Detail::TaskDesc task) {
+        EXPECT_TRUE(task.fullBlockRead);
+        submitted = std::move(task);
+        return UC::Detail::TaskHandle{1};
+    }));
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke([&](auto) { return parentComplete; }));
+    EXPECT_CALL(backend, Wait).WillOnce(testing::Return(UC::Status::OK()));
+    auto reservation = early.Reserve(blocks.data(), blocks.size(), true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->Step(2 * config.blockSize));
+    ASSERT_EQ(submitted.size(), 2);
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    auto* buffer = manager.GetTransBuffer();
+    auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
+    auto peer = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
+    auto last = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 2);
+    ASSERT_TRUE(first && peer && last);
+    for (size_t layer = 0; layer < 3; ++layer) {
+        for (size_t block = 0; block < 2; ++block) {
+            auto* address = static_cast<unsigned char*>(submitted[block].addrs.front());
+            std::memset(address + layer * config.shardSize, int(0x40 + layer), config.shardSize);
+            backend.layers->Complete(block, layer);
+        }
+        ASSERT_TRUE(reservation.batch->Step(0));
+        EXPECT_TRUE(first.Ready());
+        EXPECT_TRUE(peer.Ready());
+        EXPECT_EQ(last.Ready(), layer == 2);
+        EXPECT_FALSE(reservation.batch->Snapshot().done);
+        EXPECT_FALSE(backend.lease.expired());
+    }
+    EXPECT_EQ(*static_cast<unsigned char*>(first.Data()), 0x40);
+    EXPECT_EQ(*static_cast<unsigned char*>(last.Data()), 0x42);
+    parentComplete = true;
+    ASSERT_TRUE(reservation.batch->Step(0).Value().done);
+    EXPECT_EQ(reservation.batch->Snapshot().completedReadBytes, 2 * config.blockSize);
+    early.Release(reservation.handle);
+}

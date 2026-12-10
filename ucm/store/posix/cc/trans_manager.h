@@ -46,6 +46,12 @@ public:
         return Status::InvalidParam("invalid io engine({})", config.ioEngine);
     }
     IoEngine* GetIoEngine() const { return ioEngine_; }
+    Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
+        const std::vector<Detail::TaskHandle>& handles)
+    {
+        if (ioEngine_ != &ioEngineAio_) { return std::vector<Detail::QueuedLayerRead>{}; }
+        return ioEngineAio_.ReplanQueuedReads(handles);
+    }
 
 private:
     IoEngineAio ioEngineAio_;

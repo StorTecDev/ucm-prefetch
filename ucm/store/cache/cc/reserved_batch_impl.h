@@ -34,6 +34,8 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         std::shared_ptr<Detail::ReadProgress> progress;
         size_t creditedBytes{0};
         size_t layer{std::numeric_limits<size_t>::max()};
+        std::shared_ptr<Detail::LayerReadProgress> queuedLayers;
+        size_t observedLayers{0};
     };
     std::deque<Transfer> transfers_;
 
@@ -50,6 +52,25 @@ class ReservedPrefetch::Batch final : public Early::Batch {
             transfer.creditedBytes = retired;
             progress_.advanced = true;
         }
+    }
+
+    void PublishQueuedLayers(Reservation& r, Transfer& transfer)
+    {
+        if (!transfer.queuedLayers || status_.Failure() || discard_ || r.cancelled.load()) { return; }
+        const auto& layers = *transfer.queuedLayers;
+        const auto completed = layers.Completed();
+        if (completed == transfer.observedLayers) { return; }
+        for (size_t block = 0; block < layers.Blocks(); ++block) {
+            if (!layers.claimed[block]) { continue; }
+            for (size_t layer = 0; layer < layers.Layers(); ++layer) {
+                if (!layers.Ready(block, layer)) { continue; }
+                auto view = r.Pin(transfer.owners[block], 1).LayerView(layer);
+                if (!view.Ready()) { view.MarkReady(); }
+            }
+        }
+        // Parent Check/Wait still owns error collection and whole-block release.
+        transfer.observedLayers = completed;
+        progress_.advanced = true;
     }
 
     void Complete(Reservation& r, size_t index = 0)
@@ -177,7 +198,10 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         if (!healthy_()) { Fail(Status::StoreUnhealthy()); }
         // A slow task at the FIFO head must not hide completed read credit in
         // later tasks. Resource reaping and READY retain their original order.
-        for (auto& transfer : transfers_) { ReclaimCredit(transfer); }
+        for (auto& transfer : transfers_) {
+            ReclaimCredit(transfer);
+            PublishQueuedLayers(*r, transfer);
+        }
         if (layerReads_ && !blocking) {
             for (size_t index = 0; index < transfers_.size();) {
                 auto check = owner_.backend_->Check(transfers_[index].handle);
@@ -540,8 +564,6 @@ public:
         for (size_t block = cursor_; block < r->blocks.size(); ++block) {
             if (preparedOwners_[block]) { blocks.push_back(block); }
         }
-        // No accepted descriptor is cancelled or rebuilt. Only the producer
-        // ranges held here, still outside backend.Load, change submission order.
         auto waiting = waiting_;
         size_t newlyReady = 0, coalesced = 0;
         for (size_t block = cursor_; block < prefixShards_; ++block) {
@@ -549,6 +571,28 @@ public:
             if (preparedOwners_[block]) { continue; }
             if (!pin.Ready()) { waiting.push_back(block); ++coalesced; }
             else { ++newlyReady; }
+        }
+        std::vector<Detail::TaskHandle> queued;
+        for (const auto& transfer : transfers_) {
+            if (transfer.layer == std::numeric_limits<size_t>::max()) {
+                queued.push_back(transfer.handle);
+            }
+        }
+        if (!queued.empty()) {
+            // Only the backend can prove a descriptor has not been dequeued.
+            // It retains the parent handle and never cancels an in-flight read.
+            auto replanned = owner_.backend_->ReplanQueuedReads(queued);
+            if (!replanned) { return replanned.Error(); }
+            for (const auto& item : replanned.Value()) {
+                auto found = std::find_if(transfers_.begin(), transfers_.end(),
+                    [&](const auto& transfer) { return transfer.handle == item.handle; });
+                if (found == transfers_.end() || !item.progress ||
+                    item.progress->Blocks() != found->owners.size() ||
+                    item.progress->Layers() != layers) {
+                    return Status::Error("queued read completion layout mismatch");
+                }
+                found->queuedLayers = item.progress;
+            }
         }
         layerBlocks_ = std::move(blocks);
         layerBytes_ = std::move(bytes);

@@ -27,6 +27,7 @@
 #include "status/status.h"
 #include "type/dictionary.h"
 #include "type/types.h"
+#include "type/layer_read_progress.h"
 #include <memory>
 
 namespace UC {
@@ -168,6 +169,10 @@ public:
     virtual Expected<PrefetchResult> PrefetchReserved(uint64_t)
     { return Status::Error("reserved prefetch unsupported"); }
     virtual void ReleaseReservation(uint64_t) {}
+    // Unclaimed ranges retain their original whole-read plan and completion.
+    virtual Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
+        const std::vector<Detail::TaskHandle>&)
+    { return std::vector<Detail::QueuedLayerRead>{}; }
 
     /**
      * @brief Check whether this store's own read/write path is healthy.

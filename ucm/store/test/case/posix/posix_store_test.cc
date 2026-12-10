@@ -813,6 +813,17 @@ void CheckFileOpenMode(const std::string& path, bool direct)
     auto status = store.Wait(dump.Value());
     EXPECT_FALSE(trace.wrongMode.load());
     ASSERT_EQ(status, UC::Status::OK());
+    // Dump completion releases the source before the separate commit worker
+    // publishes the file. This test checks open flags, not that async boundary.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool published = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto found = store.LookupOnPrefix(&block, 1);
+        ASSERT_TRUE(found.HasValue());
+        if (found.Value() == 0) { published = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(published);
     auto load = store.Load(MakeDumpDesc("OpenMode", block, destination));
     ASSERT_TRUE(load.HasValue());
     ASSERT_EQ(store.Wait(load.Value()), UC::Status::OK());

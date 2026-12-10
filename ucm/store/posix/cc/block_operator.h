@@ -31,11 +31,13 @@
 #include <fcntl.h>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <vector>
 #include "logger/logger.h"
 #include "space_layout.h"
 #include "thread/cpu_affinity.h"
@@ -89,6 +91,15 @@ public:
         int32_t flags;
         OpenCallback callback;
         uint64_t tag{0};
+        size_t sourceIndex{0};
+        bool layerReplannable{false};
+    };
+    struct ReadReplacement {
+        uint64_t tag{0};
+        size_t sourceIndex{0};
+        Detail::BlockId block{};
+        std::vector<std::list<OpenTask>> layers;
+        bool replaced{false};
     };
     struct CommitTask {
         Detail::BlockId id;
@@ -143,6 +154,77 @@ public:
         q.queue.push_back(std::move(task));
         q.cv.notify_one();
     }
+    Expected<size_t> ReplaceQueuedReads(std::vector<ReadReplacement>& replacements)
+    {
+        if (replacements.empty()) { return size_t{0}; }
+        using Key = std::pair<uint64_t, size_t>;
+        std::map<Key, ReadReplacement*> plans;
+        size_t layerCount = 0;
+        for (auto& plan : replacements) {
+            if (!plan.tag || plan.replaced || plan.layers.empty() ||
+                (layerCount && layerCount != plan.layers.size()) ||
+                !plans.emplace(Key{plan.tag, plan.sourceIndex}, &plan).second) {
+                return Status::InvalidParam("invalid queued read replacement identity");
+            }
+            layerCount = plan.layers.size();
+            for (const auto& layer : plan.layers) {
+                if (layer.empty()) { return Status::InvalidParam("empty read replacement layer"); }
+                for (const auto& item : layer) {
+                    if (item.activated || (item.flags & O_ACCMODE) != O_RDONLY ||
+                        (item.flags & (O_CREAT | O_TRUNC | O_APPEND)) ||
+                        item.tag != plan.tag || item.id != plan.block ||
+                        item.sourceIndex != plan.sourceIndex || item.layerReplannable ||
+                        !item.callback) {
+                        return Status::InvalidParam("invalid queued read replacement item");
+                    }
+                }
+            }
+        }
+        // Allocate before touching the queue. Once a range is claimed, list
+        // splices cannot fail and no callback can observe both read plans.
+        std::vector<std::list<OpenTask>> layers(layerCount);
+        std::list<OpenTask> retired;
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock{openQueue_.mutex};
+            for (auto* queue : {&openQueue_.queue, &readQueue_}) {
+                auto predecessor = queue->end();
+                bool found = false, atFront = false;
+                for (auto it = queue->begin(); it != queue->end();) {
+                    auto match = plans.find(Key{it->tag, it->sourceIndex});
+                    if (match == plans.end() || match->second->replaced ||
+                        !it->layerReplannable || it->activated ||
+                        (it->flags & O_ACCMODE) != O_RDONLY ||
+                        it->id != match->second->block) {
+                        ++it;
+                        continue;
+                    }
+                    if (!found) {
+                        found = true;
+                        atFront = it == queue->begin();
+                        if (!atFront) { predecessor = std::prev(it); }
+                    }
+                    auto& plan = *match->second;
+                    for (size_t layer = 0; layer < layerCount; ++layer) {
+                        layers[layer].splice(layers[layer].end(), plan.layers[layer]);
+                    }
+                    plan.replaced = true;
+                    ++count;
+                    retired.splice(retired.end(), *queue, it++);
+                }
+                if (!found) { continue; }
+                // The predecessor was not selected, so it remains a valid
+                // anchor even when every following selected item was removed.
+                const auto position = atFront ? queue->begin() : std::next(predecessor);
+                for (auto& layer : layers) { queue->splice(position, layer); }
+            }
+            if (count) { openQueue_.cv.notify_all(); }
+        }
+        // Replacement callbacks inherit the original completion obligation.
+        // Invoking an old callback here would either fail or complete it twice.
+        return count;
+    }
+
     void CancelQueued(uint64_t tag)
     {
         std::list<OpenTask> purged;

@@ -242,3 +242,12 @@ remain unchanged; completion of one layer never releases the whole block.
 Unknown completion retains its endpoints and lease. The simulation tests do
 not establish accelerator throughput, TTFT, or a lower bound relative to
 layerwise; those require matched model runs.
+
+## Queued read ownership replacement
+
+`queued_read_replacement_test.cc` exercises both read-queue modes without
+accelerator I/O. Replacement and dequeue use the same queue lock: an already
+dequeued read remains the sole producer, while queued replacements inherit one
+parent completion obligation. Tests cover layer-major order, unaffected read
+order, invalid/duplicate plans, repeated claims, writes, and cancellation races.
+The primitive alone does not enable early layer consumption or prove throughput.

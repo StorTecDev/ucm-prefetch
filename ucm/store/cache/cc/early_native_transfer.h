@@ -91,8 +91,13 @@ class EarlyNativeTransfer final : public Detail::TaskWrapper<EarlyNativeTask, De
             task->owners.clear();
             task->followers.clear();
         }
-        // The all-READY path still submits immediately, without data queueing.
-        if (!task->task.desc.mixedLayerLoad && task->status.Success() && task->owners.empty() && task->followers.empty()) {
+        // A mixed generation can be fully READY by a later layer. Its retained
+        // pins provide the same direct-submit protection as an ordinary load;
+        // a preparation-thread hop and child receipt add no readiness guarantee.
+        if (task->status.Success() && task->owners.empty() && task->followers.empty() &&
+            (!task->task.desc.mixedLayerLoad ||
+             (!task->guards->empty() && std::all_of(task->guards->begin(), task->guards->end(),
+                 [](const auto& pin) { return pin.Ready(); })))) {
             SubmitNative(*task);
         }
         {
@@ -189,7 +194,7 @@ class EarlyNativeTransfer final : public Detail::TaskWrapper<EarlyNativeTask, De
 
     bool Advance(EarlyNativeTask& t, bool stopping)
     {
-        if (t.task.desc.mixedLayerLoad) { return AdvanceMixed(t, stopping); }
+        if (t.task.desc.mixedLayerLoad && !t.submitted) { return AdvanceMixed(t, stopping); }
         if (stopping || failureSet_.Contains(t.id)) { t.Fail(Status::Timeout()); }
         // Inspect every accepted read: no FIFO dependency between owners.
         for (auto it = t.reads.begin(); it != t.reads.end();) {

@@ -1,5 +1,6 @@
 // Real native queues with CPU copies; no model or accelerator is used.
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <thread>
 #include <gtest/gtest.h>
@@ -13,7 +14,18 @@ protected:
     testing::NiceMock<UC::Test::Detail::MockStore> backend;
     UC::CacheStore::Config config;
     UC::CacheStore::TransBuffer buffer;
-    UC::CacheStore::TransManager native;
+    class ObservedTransManager : public UC::CacheStore::TransManager {
+        const std::thread::id caller_ = std::this_thread::get_id();
+    public:
+        std::atomic<size_t> submissions{0}, callerSubmissions{0};
+    protected:
+        void Dispatch(TaskPtr task, WaiterPtr waiter) override
+        {
+            ++submissions;
+            if (std::this_thread::get_id() == caller_) { ++callerSubmissions; }
+            TransManager::Dispatch(std::move(task), std::move(waiter));
+        }
+    } native;
     std::unique_ptr<UC::CacheStore::EarlyNativeTransfer> queue;
 
     void SetUp() override
@@ -159,4 +171,34 @@ TEST_F(UCEarlyMixedTransferTest, MissingHandleCannotAuthorizeNativeSubmission)
     ASSERT_TRUE(result);
     EXPECT_TRUE(queue->Wait(result.Value()).Failure());
     for (auto byte : output) { EXPECT_EQ(byte, 0); }
+}
+
+TEST_F(UCEarlyMixedTransferTest, FullyReadyLayerSubmitsWithoutPreparationThread)
+{
+    auto first = Producer(1);
+    auto second = Producer(2);
+    ASSERT_TRUE(first && second);
+    std::memset(first.Data(), 0x31, 4096);
+    std::memset(second.Data(), 0x62, 4096);
+    first.MarkReady();
+    second.MarkReady();
+    std::array<unsigned char, 8192> output{};
+    auto result = Submit({1, 2}, output.data());
+    ASSERT_TRUE(result);
+    // Checking the submitting thread avoids timing-dependent assertions about
+    // whether an unrelated preparation task happened to finish first.
+    EXPECT_EQ(native.callerSubmissions.load(), 1);
+    EXPECT_TRUE(queue->Wait(result.Value()).Success());
+    EXPECT_EQ(native.submissions.load(), 1);
+    for (size_t i = 0; i < output.size(); ++i) {
+        EXPECT_EQ(output[i], i < 4096 ? 0x31 : 0x62);
+    }
+}
+
+TEST_F(UCEarlyMixedTransferTest, EmptyMixedTaskCompletesWithoutNativeSubmission)
+{
+    auto result = Submit({}, nullptr);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(queue->Wait(result.Value()).Success());
+    EXPECT_EQ(native.submissions.load(), 0);
 }

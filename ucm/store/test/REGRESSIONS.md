@@ -209,7 +209,11 @@ descriptor cannot complete a parent early, missing/producer-owned handles are
 rejected, and failure or timeout does not poison another producer's source.
 The backend expects no additional reads: the existing prefetch owner remains
 responsible for producing data. The ordinary Early transfer regressions run
-alongside it.
+alongside it. `FullyReadyLayerSubmitsWithoutPreparationThread` verifies that
+an already-ready mixed layer reaches the native queue on the submitting thread
+and copies both protected sources correctly, without relying on timing thresholds.
+`EmptyMixedTaskCompletesWithoutNativeSubmission` keeps an empty plan out of the
+native completion protocol.
 
 The native tests cover one component of the mixed path. Candidate protocol,
 protected partial handles and same-step model admission have separate CPU

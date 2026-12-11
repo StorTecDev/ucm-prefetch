@@ -258,3 +258,15 @@ claims, cancellation drain and short reads. Cache integration verifies shared
 protected layer visibility without releasing the parent lease. Completion
 progress is allocated only for explicitly selected mixed plans, never treated
 as permission to bypass parent Check/Wait.
+
+### Mixed whole-read completion and first-layer gating
+
+`InFlightWholeBlockCannotHoldTheFirstLayerGateClosed` covers a backend parent
+whose first block has already left the open queue when the remaining blocks
+switch to layer reads. A successful original whole-block completion must become
+visible before the parent drains, or first-layer gating can wait on itself.
+`WholeReadCompletionOpensGateWithoutReleasingTheMixedParent` checks publication
+through the cache owner while retaining the parent task and lease. Companion
+POSIX cases reject missing completion proof without changing queued work and
+ensure short reads never publish readiness. Byte retirement remains separate
+from successful data completion.

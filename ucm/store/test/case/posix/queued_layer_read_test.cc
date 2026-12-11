@@ -99,12 +99,15 @@ protected:
         engine = std::make_unique<UC::PosixStore::IoEngineAio>();
         return engine->Setup(config, &layout);
     }
-    auto Submit()
+    auto Submit(bool mixedCapable = false)
     {
         UC::Detail::TaskDesc task;
         task.fullBlockRead = true;
         task.readProgress = std::make_shared<UC::Detail::ReadProgress>();
         auto progress = task.readProgress;
+        if (mixedCapable) {
+            task.wholeReadProgress = std::make_shared<UC::Detail::WholeBlockReadProgress>(blocks.size());
+        }
         for (size_t block = 0; block < blocks.size(); ++block) {
             task.push_back({blocks[block], 0, {buffers[block].get()}});
         }
@@ -224,6 +227,7 @@ TEST_F(UCQueuedLayerReadTest, SharedReadGroupPublishesFirstLayersAcrossIndepende
         UC::Detail::TaskDesc task;
         task.fullBlockRead = true;
         task.readProgress = std::make_shared<UC::Detail::ReadProgress>();
+        task.wholeReadProgress = std::make_shared<UC::Detail::WholeBlockReadProgress>(1);
         credits.push_back(task.readProgress);
         task.push_back({blocks[block], 0, {buffers[block].get()}});
         auto handle = engine->Submit({UC::PosixStore::TransTask::Type::LOAD, std::move(task)});
@@ -257,4 +261,79 @@ TEST_F(UCQueuedLayerReadTest, SharedReadGroupPublishesFirstLayersAcrossIndepende
         auto* data = static_cast<unsigned char*>(buffers[block].get());
         EXPECT_TRUE(std::all_of(data, data + blockBytes, [block](auto c) { return c == 0x30 + block; }));
     }
+}
+
+TEST_F(UCQueuedLayerReadTest, InFlightWholeBlockCannotHoldTheFirstLayerGateClosed)
+{
+    ASSERT_TRUE(Start().Success());
+    OpenStageGate gate;
+    auto [handle, bytes] = Submit(true);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(gate.Wait(1));
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto replanned = engine->ReplanQueuedReads({handle.Value()}, group);
+    ASSERT_TRUE(replanned);
+    ASSERT_EQ(replanned.Value().size(), 1);
+    auto progress = replanned.Value().front().progress;
+    EXPECT_EQ(progress->claimed, (std::vector<bool>{false, true, true}));
+    gate.ReleaseFirst();
+    const bool layersFinished = WaitCount(*progress, 4);
+    EXPECT_TRUE(layersFinished);
+    EXPECT_TRUE(progress->Ready(1, 0));
+    EXPECT_TRUE(progress->Ready(2, 0));
+    // This original whole-block read shares a parent with deferred layers.
+    // Its successful completion must be visible before that parent can drain.
+    EXPECT_TRUE(progress->Ready(0, 0));
+    EXPECT_TRUE(progress->Ready(0, 1));
+    EXPECT_FALSE(progress->Ready(1, 1));
+    auto complete = engine->Check(handle.Value());
+    EXPECT_TRUE(complete);
+    if (complete) { EXPECT_FALSE(complete.Value()); }
+    group->FirstLayerReady();
+    gate.ReleaseAll();
+    EXPECT_TRUE(engine->Wait(handle.Value()).Success());
+    EXPECT_EQ(bytes->retiredBytes.load(), 3 * blockBytes);
+}
+
+TEST_F(UCQueuedLayerReadTest, GatedReplanRejectsUntrackedWholeReadsWithoutChangingTheirPlan)
+{
+    ASSERT_TRUE(Start().Success());
+    OpenStageGate gate;
+    auto [handle, bytes] = Submit();
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(gate.Wait(1));
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto replanned = engine->ReplanQueuedReads({handle.Value()}, group);
+    EXPECT_FALSE(replanned);
+    gate.ReleaseAll();
+    EXPECT_TRUE(engine->Wait(handle.Value()).Success());
+    EXPECT_EQ(bytes->retiredBytes.load(), 3 * blockBytes);
+}
+
+TEST_F(UCQueuedLayerReadTest, ShortWholeReadCannotPublishFirstLayerThroughTheSharedParent)
+{
+    std::filesystem::resize_file(layout.DataFilePath(blocks[0], false), 4096);
+    ASSERT_TRUE(Start().Success());
+    OpenStageGate gate;
+    auto [handle, bytes] = Submit(true);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(gate.Wait(1));
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto replanned = engine->ReplanQueuedReads({handle.Value()}, group);
+    ASSERT_TRUE(replanned);
+    ASSERT_EQ(replanned.Value().size(), 1);
+    auto progress = replanned.Value().front().progress;
+    gate.ReleaseFirst();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (bytes->retiredBytes.load() < blockBytes && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_GE(bytes->retiredBytes.load(), blockBytes);
+    EXPECT_FALSE(progress->Ready(0, 0));
+    EXPECT_FALSE(progress->WholeReady(0));
+    EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::WAITING);
+    group->Cancel();
+    gate.ReleaseAll();
+    EXPECT_TRUE(engine->Wait(handle.Value()).Failure());
+    EXPECT_EQ(bytes->retiredBytes.load(), 3 * blockBytes);
 }

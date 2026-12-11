@@ -59,6 +59,25 @@ struct Shard {
 };
 
 
+// A mixed plan can split only the still-queued part of an existing task. Its
+// in-flight whole blocks need independent success proof to open the layer gate.
+class WholeBlockReadProgress {
+    std::vector<std::atomic<bool>> ready_;
+    std::atomic<size_t> completed_{0};
+public:
+    explicit WholeBlockReadProgress(size_t blocks) : ready_(blocks)
+    { for (auto& value : ready_) { value.store(false, std::memory_order_relaxed); } }
+    size_t Blocks() const { return ready_.size(); }
+    size_t Completed() const { return completed_.load(std::memory_order_acquire); }
+    bool Ready(size_t block) const { return ready_[block].load(std::memory_order_acquire); }
+    void Complete(size_t block)
+    {
+        if (!ready_[block].exchange(true, std::memory_order_release)) {
+            completed_.fetch_add(1, std::memory_order_release);
+        }
+    }
+};
+
 // I/O budget only; retired bytes do not imply success, READY or task reaping.
 // Each read retires once after physical completion or a terminal pre-submit failure.
 // Backends without progress retain whole-task accounting.
@@ -93,6 +112,8 @@ struct TaskDesc : std::vector<Shard> {
     // Cache ingress: retry supplied, compute-ready layers and close this write batch.
     bool finalizeBlockDump{false};
     std::shared_ptr<ReadProgress> readProgress;
+    // Allocated before submission only for protected, mixed-capable producers.
+    std::shared_ptr<WholeBlockReadProgress> wholeReadProgress;
     std::shared_ptr<LayerReadGroup> layerReadGroup;
 };
 

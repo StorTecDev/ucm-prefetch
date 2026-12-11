@@ -90,6 +90,11 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         const auto completed = layers.Completed();
         if (completed == transfer.observedLayers) { return; }
         for (size_t block = 0; block < layers.Blocks(); ++block) {
+            if (layers.WholeReady(block)) {
+                auto& pin = r.Pin(transfer.owners[block], 1);
+                if (!pin.Ready()) { pin.MarkReady(); }
+                continue;
+            }
             if (!layers.claimed[block]) { continue; }
             for (size_t layer = 0; layer < layers.Layers(); ++layer) {
                 if (!layers.Ready(block, layer)) { continue; }
@@ -363,6 +368,10 @@ class ReservedPrefetch::Batch final : public Early::Batch {
                     const auto readShards = task.fullBlockRead
                         ? task.size() * owner_.shardsPerBlock_ : owners.size();
                     task.readProgress = std::make_shared<Detail::ReadProgress>();
+                    if (task.fullBlockRead && !preparedOwners_.empty()) {
+                        task.wholeReadProgress =
+                            std::make_shared<Detail::WholeBlockReadProgress>(task.size());
+                    }
                     transfers_.push_back({0, std::move(owners), readBytes, task.readProgress, 0, submittedLayer});
                     active_ = r;
                     auto& transfer = transfers_.back();

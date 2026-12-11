@@ -126,7 +126,11 @@ public:
                 parent = it->second.w;
             }
             if (task->type != TransTask::Type::LOAD || !task->desc.fullBlockRead) { continue; }
-            auto progress = std::make_shared<Detail::LayerReadProgress>(task->desc.size(), layers);
+            const auto& whole = task->desc.wholeReadProgress;
+            if (group && group->Enabled() && (!whole || whole->Blocks() != task->desc.size())) {
+                return Status::InvalidParam("gated replan lacks whole-block completion proof");
+            }
+            auto progress = std::make_shared<Detail::LayerReadProgress>(task->desc.size(), layers, whole);
             const auto resultIndex = result.size();
             result.push_back({handle, progress});
             for (size_t block = 0; block < task->desc.size(); ++block) {
@@ -235,6 +239,9 @@ private:
                 UC::Metrics::UpdateStats(readBytes, static_cast<double>(expectedBytes));
                 if (fullBlockRead) { UC::Metrics::UpdateStats(fullOps, 1.0); }
                 if (slice.progress) { slice.progress->Complete(slice.block, slice.layer); }
+                else if (fullBlockRead && task->desc.wholeReadProgress) {
+                    task->desc.wholeReadProgress->Complete(slice.block);
+                }
             }
         }
         if constexpr (dump) {
@@ -368,7 +375,7 @@ private:
             task.layerReplannable = !dump && t->desc.fullBlockRead && shard.index == 0 &&
                 shard.addrs.size() == 1 && shard.addrs.front();
             task.callback = [this, t, w, i](BlockOperator::OpenResult result) {
-                OnOpenCallback<dump>(t, w, t->desc[i], result, ReadSlice{});
+                OnOpenCallback<dump>(t, w, t->desc[i], result, ReadSlice{nullptr, i, 0});
             };
             tasks.push_back(std::move(task));
         }

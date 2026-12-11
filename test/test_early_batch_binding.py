@@ -5,6 +5,7 @@ PSync seeds complete before lookup; this does not certify native AIO commit
 ordering or measure SSD performance.
 """
 
+import concurrent.futures
 import array
 import gc
 from pathlib import Path
@@ -441,7 +442,12 @@ def test_mixed_layer_h2d_completes_before_later_layers_are_read(tmp_path):
     batch = reservation["batch"]
     assert not batch.activate()["done"]
     assert batch.prepare_mixed() and batch.can_consume_partially
-    batch.use_layer_reads()
+    group = batch.use_layer_reads()
+    assert group is not None
+    assert batch.use_layer_reads() is group
+    assert batch.use_layer_reads(group) is group
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        assert all(item is group for item in pool.map(lambda _: batch.use_layer_reads(), range(4)))
     target = np.zeros_like(source)
     messages = []
     observer = Consumer("consumer", messages.append, lambda reason: pytest.fail(reason))

@@ -75,7 +75,8 @@ protected:
         };
         return item;
     }
-    Operator::ReadReplacement Plan(uint64_t tag, size_t slot, int firstLabel, size_t layers = 2)
+    Operator::ReadReplacement Plan(uint64_t tag, size_t slot, int firstLabel, size_t layers = 2,
+                                   std::shared_ptr<UC::Detail::LayerReadGroup> group = {})
     {
         Operator::ReadReplacement plan;
         plan.tag = tag;
@@ -85,6 +86,8 @@ protected:
         for (size_t layer = 0; layer < layers; ++layer) {
             auto item = Task(tag, slot, firstLabel + static_cast<int>(layer));
             item.layerReplannable = false;
+            item.layerReadGroup = group;
+            item.readLayer = layer;
             plan.layers[layer].push_back(std::move(item));
         }
         return plan;
@@ -227,6 +230,125 @@ TEST_P(UCQueuedReadReplacementTest, EmptyAndDuplicatePlansLeaveTheOriginalOrder)
     Start();
     ASSERT_TRUE(results->Wait(2));
     EXPECT_EQ(results->Snapshot(), (std::vector<int>{100, 200}));
+}
+
+
+TEST_P(UCQueuedReadReplacementTest, OneAttemptMergesReservationsAndUnsubmittedTailByLayer)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    constexpr size_t layers = 14;
+    std::vector<Operator::ReadReplacement> first, second;
+    for (size_t block = 0; block < 96; ++block) {
+        queue->Submit({Task(block < 47 ? 1 : 2, block, -1)});
+        auto plan = Plan(block < 47 ? 1 : 2, block, int(block * 100), layers, group);
+        (block < 47 ? first : second).push_back(std::move(plan));
+    }
+    ASSERT_EQ(queue->ReplaceQueuedReads(first).Value(), 47);
+    ASSERT_EQ(queue->ReplaceQueuedReads(second).Value(), 49);
+    for (size_t layer = 0; layer < layers; ++layer) {
+        std::list<Operator::OpenTask> tail;
+        for (size_t block = 96; block < 104; ++block) {
+            auto task = Task(3, block, int(block * 100 + layer));
+            task.layerReplannable = false;
+            task.layerReadGroup = group;
+            task.readLayer = layer;
+            tail.push_back(std::move(task));
+        }
+        queue->Submit(std::move(tail));
+    }
+    Start();
+    ASSERT_TRUE(results->Wait(104 * layers));
+    const auto actual = results->Snapshot();
+    std::vector<int> expected;
+    for (size_t layer = 0; layer < layers; ++layer) {
+        for (size_t block = 0; block < 104; ++block) {
+            expected.push_back(int(block * 100 + layer));
+        }
+    }
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_P(UCQueuedReadReplacementTest, DifferentAttemptsAndOrdinaryMessagesRetainTheirOrder)
+{
+    auto a = std::make_shared<UC::Detail::LayerReadGroup>();
+    auto b = std::make_shared<UC::Detail::LayerReadGroup>();
+    queue->Submit({Task(1, 0, 100), Task(9, 9, 900), Task(2, 2, 200), Task(3, 3, 300)});
+    std::vector<Operator::ReadReplacement> first{Plan(1, 0, 10, 2, a)};
+    std::vector<Operator::ReadReplacement> other{Plan(2, 2, 20, 2, b)};
+    std::vector<Operator::ReadReplacement> second{Plan(3, 3, 30, 2, a)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(first).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(other).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(second).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(7));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 30, 11, 900, 20, 21, 31}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, EarlierQueueAnchorDoesNotBreakAnExistingGroupOrder)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    queue->Submit({Task(1, 0, 100), Task(9, 9, 900), Task(2, 2, 200)});
+    std::vector<Operator::ReadReplacement> later{Plan(2, 2, 20, 2, group)};
+    std::vector<Operator::ReadReplacement> earlier{Plan(1, 0, 10, 2, group)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(later).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(earlier).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(5));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{900, 20, 10, 21, 11}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, CancellingOneParentDoesNotCancelItsReadGroup)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    std::weak_ptr<UC::Detail::LayerReadGroup> lifetime = group;
+    queue->Submit({Task(1, 0, 100), Task(2, 1, 200)});
+    std::vector<Operator::ReadReplacement> first{Plan(1, 0, 10, 2, group)};
+    std::vector<Operator::ReadReplacement> second{Plan(2, 1, 20, 2, group)};
+    std::atomic<size_t> cancelled{0};
+    for (auto& layer : first.front().layers) {
+        layer.front().callback = [&](Operator::OpenResult result) {
+            EXPECT_EQ(result.error, ECANCELED);
+            ++cancelled;
+        };
+    }
+    ASSERT_EQ(queue->ReplaceQueuedReads(first).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(second).Value(), 1);
+    group.reset();
+    EXPECT_FALSE(lifetime.expired());
+    queue->CancelQueued(1);
+    EXPECT_EQ(cancelled.load(), 2);
+    EXPECT_FALSE(lifetime.expired());
+    Start();
+    ASSERT_TRUE(results->Wait(2));
+    queue.reset();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{20, 21}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, InconsistentReadGroupLeavesOriginalsUntouched)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    queue->Submit({Task(1, 0, 100)});
+    std::vector<Operator::ReadReplacement> plans{Plan(1, 0, 10, 2, group)};
+    plans.front().layers.back().front().layerReadGroup =
+        std::make_shared<UC::Detail::LayerReadGroup>();
+    EXPECT_FALSE(queue->ReplaceQueuedReads(plans));
+    EXPECT_FALSE(plans.front().replaced);
+    Start();
+    ASSERT_TRUE(results->Wait(1));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{100}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, WrongLayerIdentityLeavesOriginalsUntouched)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    queue->Submit({Task(1, 0, 100)});
+    std::vector<Operator::ReadReplacement> plans{Plan(1, 0, 10, 2, group)};
+    plans.front().layers.back().front().readLayer = 0;
+    EXPECT_FALSE(queue->ReplaceQueuedReads(plans));
+    Start();
+    ASSERT_TRUE(results->Wait(1));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{100}));
 }
 
 INSTANTIATE_TEST_SUITE_P(ReadQueueModes, UCQueuedReadReplacementTest, testing::Values(0, 2));

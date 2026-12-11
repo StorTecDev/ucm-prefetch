@@ -1827,9 +1827,11 @@ TEST(UCCacheEarlyStoreTest, MixedLayersReuseWholeBlockPinsAndPublishActualLayerC
     blocks[1][0] = std::byte{1};
     EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{1}));
     size_t nextLayer = 0;
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
     EXPECT_CALL(backend, Load).Times(3).WillRepeatedly(testing::Invoke(
         [&](UC::Detail::TaskDesc task) {
             EXPECT_FALSE(task.fullBlockRead);
+            EXPECT_EQ(task.layerReadGroup, group);
             EXPECT_EQ(task.size(), 2);
             for (size_t block = 0; block < task.size(); ++block) {
                 EXPECT_EQ(task[block].owner, blocks[block]);
@@ -1844,7 +1846,10 @@ TEST(UCCacheEarlyStoreTest, MixedLayersReuseWholeBlockPinsAndPublishActualLayerC
     ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
     ASSERT_TRUE(reservation.batch->CanConsumePartially());
     EXPECT_EQ(reservation.batch->Snapshot().result.l2ReadBytes, 0);
-    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    ASSERT_TRUE(reservation.batch->UseLayerReads(group).Success());
+    EXPECT_TRUE(reservation.batch->UseLayerReads(group).Success());
+    EXPECT_TRUE(reservation.batch->UseLayerReads(
+        std::make_shared<UC::Detail::LayerReadGroup>()).Failure());
     auto* buffer = manager.GetTransBuffer();
     auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
     auto last = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 2);
@@ -2135,7 +2140,8 @@ TEST(UCCacheEarlyStoreTest, QueuedLayersPublishProtectedDataWithoutCompletingPar
         std::shared_ptr<UC::Detail::LayerReadProgress> layers =
             std::make_shared<UC::Detail::LayerReadProgress>(2, 3);
         UC::Expected<std::vector<UC::Detail::QueuedLayerRead>> ReplanQueuedReads(
-            const std::vector<UC::Detail::TaskHandle>& handles) override
+            const std::vector<UC::Detail::TaskHandle>& handles,
+            std::shared_ptr<UC::Detail::LayerReadGroup> = {}) override
         {
             EXPECT_EQ(handles, (std::vector<UC::Detail::TaskHandle>{1}));
             layers->claimed = {true, true};

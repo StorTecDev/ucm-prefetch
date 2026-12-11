@@ -18,6 +18,7 @@ public:
 struct BoundBatch {
     pybind11::object pipeline;  // keep the exact native store and health wrapper alive
     std::shared_ptr<UC::Early::Batch> batch;
+    std::shared_ptr<Detail::LayerReadGroup> readGroup;
     ~BoundBatch()
     {
         pybind11::gil_scoped_release release;
@@ -140,6 +141,8 @@ void BindOperations(pybind11::module_& module)
         py::gil_scoped_release release;
         return provider.WaitRelease(epoch, std::min(milliseconds, 1000u));
     });
+    py::class_<Detail::LayerReadGroup, std::shared_ptr<Detail::LayerReadGroup>>(
+        module, "EarlyLayerReadGroup");
     py::class_<BoundBatch>(module, "EarlyBatch")
         .def("activate", [](BoundBatch& b) {
             UC::Early::Progress progress;
@@ -165,11 +168,23 @@ void BindOperations(pybind11::module_& module)
             py::gil_scoped_release release;
             return ValueOrThrow<NotFoundError, UnhealthyError>(b.batch->PrepareMixed());
         })
-        .def("use_layer_reads", [](BoundBatch& b) {
-            py::gil_scoped_release release;
-            auto status = b.batch->UseLayerReads();
-            if (status.Failure()) { throw std::runtime_error(status.ToString()); }
-        })
+        .def("use_layer_reads", [](BoundBatch& b, std::shared_ptr<Detail::LayerReadGroup> group) {
+            if (!group) { group = b.readGroup; }
+            if (!group) { group = std::make_shared<Detail::LayerReadGroup>(); }
+            if (b.readGroup && group != b.readGroup) {
+                throw std::runtime_error("mixed read group changed after selection");
+            }
+            // Cache identity under the GIL; concurrent callers must not assign
+            // different groups while the native call releases it. This carries
+            // no authority: native protection is checked on every invocation.
+            b.readGroup = group;
+            {
+                py::gil_scoped_release release;
+                auto status = b.batch->UseLayerReads(group);
+                if (status.Failure()) { throw std::runtime_error(status.ToString()); }
+            }
+            return group;
+        }, py::arg("group") = nullptr)
         .def_property_readonly("can_consume_partially", [](const BoundBatch& b) {
             py::gil_scoped_release release;
             return b.batch->CanConsumePartially();

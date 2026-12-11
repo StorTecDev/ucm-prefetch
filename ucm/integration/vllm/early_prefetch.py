@@ -488,6 +488,7 @@ class WorkerJob:
     lookup_paused: bool = False
     mixed_offer: ProtectedCandidateOffer | None = None
     mixed_selected: bool = False
+    mixed_read_group: object | None = None
 
 
 @dataclass(eq=False)
@@ -1027,7 +1028,7 @@ class EarlyWorker:
             if job.mixed_selected and not batch.mixed_layer_plan:
                 # Selection only signals this existing producer thread. Model
                 # metadata binding must not wait for a backend submission lock.
-                capability.use_layer_reads()
+                job.mixed_read_group = capability.use_layer_reads(job.mixed_read_group)
                 batch.mixed_layer_plan = True
             if not batch.started:
                 batch.started = True

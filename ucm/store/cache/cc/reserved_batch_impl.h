@@ -21,6 +21,7 @@ class ReservedPrefetch::Batch final : public Early::Batch {
     std::deque<size_t> waiting_;
     bool mixedPrepared_{false};
     bool layerReads_{false};
+    std::shared_ptr<Detail::LayerReadGroup> layerReadGroup_;
     std::vector<bool> preparedOwners_;
     std::vector<size_t> layerBlocks_;
     std::vector<size_t> layerBytes_;
@@ -253,6 +254,7 @@ class ReservedPrefetch::Batch final : public Early::Batch {
                 EarlyStats::Phase positioning{stats_->pinMs};
                 if (layerReads_ && LayerReadsPending()) {
                     submittedLayer = readLayer_;
+                    task.layerReadGroup = layerReadGroup_;
                     const auto bytes = layerBytes_[readLayer_];
                     const auto limit = std::min(layerBlocks_.size(), layerCursor_ + size_t{64});
                     while (layerCursor_ < limit && availableBytes >= bytes) {
@@ -540,7 +542,7 @@ public:
         return true;
     }
 
-    Status UseLayerReads() override
+    Status UseLayerReads(std::shared_ptr<Detail::LayerReadGroup> group = {}) override
     {
         std::lock_guard lock(mutex_);
         auto r = active_ ? active_ : reservation_.lock();
@@ -548,7 +550,11 @@ public:
             discard_ || cutoff_ || !healthy_()) {
             return Status::Error("mixed read plan lacks complete protection");
         }
+        if (group && layerReadGroup_ && group != layerReadGroup_) {
+            return Status::InvalidParam("mixed read group changed after selection");
+        }
         if (layerReads_ || r->ready || progress_.done) { return Status::OK(); }
+        if (!group) { group = std::make_shared<Detail::LayerReadGroup>(); }
         std::vector<size_t> blocks, bytes;
         const auto layers = owner_.buffer_->LayerCount();
         size_t totalBytes = 0;
@@ -581,7 +587,7 @@ public:
         if (!queued.empty()) {
             // Only the backend can prove a descriptor has not been dequeued.
             // It retains the parent handle and never cancels an in-flight read.
-            auto replanned = owner_.backend_->ReplanQueuedReads(queued);
+            auto replanned = owner_.backend_->ReplanQueuedReads(queued, group);
             if (!replanned) { return replanned.Error(); }
             for (const auto& item : replanned.Value()) {
                 auto found = std::find_if(transfers_.begin(), transfers_.end(),
@@ -594,6 +600,7 @@ public:
                 found->queuedLayers = item.progress;
             }
         }
+        layerReadGroup_ = std::move(group);
         layerBlocks_ = std::move(blocks);
         layerBytes_ = std::move(bytes);
         waiting_ = std::move(waiting);

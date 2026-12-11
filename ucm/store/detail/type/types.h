@@ -56,6 +56,10 @@ struct Shard {
     std::vector<void*> addrs; /* Tensor or host-slice addresses */
 };
 
+// Shared only by reservations of one selected mixed attempt. Its lifetime
+// prevents a later attempt from reusing a still-queued ordering identity.
+struct LayerReadGroup {};
+
 // I/O budget only; retired bytes do not imply success, READY or task reaping.
 // Each read retires once after physical completion or a terminal pre-submit failure.
 // Backends without progress retain whole-task accounting.
@@ -90,6 +94,7 @@ struct TaskDesc : std::vector<Shard> {
     // Cache ingress: retry supplied, compute-ready layers and close this write batch.
     bool finalizeBlockDump{false};
     std::shared_ptr<ReadProgress> readProgress;
+    std::shared_ptr<LayerReadGroup> layerReadGroup;
 };
 
 }  // namespace UC::Detail

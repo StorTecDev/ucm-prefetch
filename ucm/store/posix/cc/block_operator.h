@@ -93,6 +93,8 @@ public:
         uint64_t tag{0};
         size_t sourceIndex{0};
         bool layerReplannable{false};
+        std::shared_ptr<Detail::LayerReadGroup> layerReadGroup;
+        size_t readLayer{0};
     };
     struct ReadReplacement {
         uint64_t tag{0};
@@ -137,7 +139,10 @@ public:
     {
         auto& q = openQueue_;
         std::lock_guard<std::mutex> lock{q.mutex};
-        if (writeInflightLimit_ == 0) {
+        if (!tasks.empty() && tasks.front().layerReadGroup) {
+            auto& target = writeInflightLimit_ == 0 ? q.queue : readQueue_;
+            InsertLayerReads(target, tasks, target.end());
+        } else if (writeInflightLimit_ == 0) {
             q.queue.splice(q.queue.end(), tasks);
         } else {
             while (!tasks.empty()) {
@@ -160,6 +165,8 @@ public:
         using Key = std::pair<uint64_t, size_t>;
         std::map<Key, ReadReplacement*> plans;
         size_t layerCount = 0;
+        std::shared_ptr<Detail::LayerReadGroup> group;
+        bool groupSet = false;
         for (auto& plan : replacements) {
             if (!plan.tag || plan.replaced || plan.layers.empty() ||
                 (layerCount && layerCount != plan.layers.size()) ||
@@ -167,6 +174,7 @@ public:
                 return Status::InvalidParam("invalid queued read replacement identity");
             }
             layerCount = plan.layers.size();
+            size_t layerIndex = 0;
             for (const auto& layer : plan.layers) {
                 if (layer.empty()) { return Status::InvalidParam("empty read replacement layer"); }
                 for (const auto& item : layer) {
@@ -174,10 +182,15 @@ public:
                         (item.flags & (O_CREAT | O_TRUNC | O_APPEND)) ||
                         item.tag != plan.tag || item.id != plan.block ||
                         item.sourceIndex != plan.sourceIndex || item.layerReplannable ||
-                        !item.callback) {
+                        !item.callback ||
+                        (item.layerReadGroup && item.readLayer != layerIndex) ||
+                        (groupSet && item.layerReadGroup != group)) {
                         return Status::InvalidParam("invalid queued read replacement item");
                     }
+                    group = item.layerReadGroup;
+                    groupSet = true;
                 }
+                ++layerIndex;
             }
         }
         // Allocate before touching the queue. Once a range is claimed, list
@@ -216,7 +229,9 @@ public:
                 // The predecessor was not selected, so it remains a valid
                 // anchor even when every following selected item was removed.
                 const auto position = atFront ? queue->begin() : std::next(predecessor);
-                for (auto& layer : layers) { queue->splice(position, layer); }
+                std::list<OpenTask> incoming;
+                for (auto& layer : layers) { incoming.splice(incoming.end(), layer); }
+                InsertLayerReads(*queue, incoming, position);
             }
             if (count) { openQueue_.cv.notify_all(); }
         }
@@ -225,6 +240,34 @@ public:
         return count;
     }
 
+private:
+    static void InsertLayerReads(std::list<OpenTask>& queue, std::list<OpenTask>& incoming,
+                                 std::list<OpenTask>::iterator fallback)
+    {
+        if (incoming.empty()) { return; }
+        const auto group = incoming.front().layerReadGroup;
+        if (!group) {
+            queue.splice(fallback, incoming);
+            return;
+        }
+        // The producer supplies one group's layer-ordered descriptors. Merge in
+        // O(queued + incoming), retaining existing nodes and unrelated FIFO order.
+        // Keeping this identity across reservations lets a newly submitted first
+        // layer overtake this attempt's queued later layers without extra I/O.
+        auto remainder = fallback;
+        bool pastFallback = false;
+        for (auto it = queue.begin(); it != queue.end() && !incoming.empty(); ++it) {
+            if (it == fallback) { pastFallback = true; }
+            if (it->layerReadGroup != group) { continue; }
+            if (pastFallback) { remainder = std::next(it); }
+            auto end = incoming.begin();
+            while (end != incoming.end() && end->readLayer < it->readLayer) { ++end; }
+            queue.splice(it, incoming, incoming.begin(), end);
+        }
+        queue.splice(remainder, incoming);
+    }
+
+public:
     void CancelQueued(uint64_t tag)
     {
         std::list<OpenTask> purged;

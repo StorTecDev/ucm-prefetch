@@ -171,7 +171,8 @@ public:
     virtual void ReleaseReservation(uint64_t) {}
     // Unclaimed ranges retain their original whole-read plan and completion.
     virtual Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
-        const std::vector<Detail::TaskHandle>&)
+        const std::vector<Detail::TaskHandle>&,
+        std::shared_ptr<Detail::LayerReadGroup> = {})
     { return std::vector<Detail::QueuedLayerRead>{}; }
 
     /**

@@ -46,7 +46,7 @@ public:
     virtual bool CanConsumePartially() const { return false; }
     // Preparation owns no new admission authority and submits no I/O.
     virtual Expected<bool> PrepareMixed() { return false; }
-    virtual Status UseLayerReads() { return Status::Error("mixed layer reads unsupported"); }
+    virtual Status UseLayerReads(std::shared_ptr<Detail::LayerReadGroup> group = {}) { return Status::Error("mixed layer reads unsupported"); }
     // Installed by the existing health wrapper before publication to Python.
     void SetHealthGuard(std::function<bool()> healthy) { healthy_ = std::move(healthy); }
 };

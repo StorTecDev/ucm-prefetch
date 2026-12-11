@@ -382,7 +382,7 @@ def test_existing_data_thread_prepares_and_switches_only_selected_candidates(ena
     native = part.reservation["batch"]
     events = []
     native.prepare_mixed = Mock(side_effect=lambda: events.append("prepare") or True)
-    native.use_layer_reads = Mock(side_effect=lambda: events.append("layers"))
+    native.use_layer_reads = Mock(side_effect=lambda group: events.append("layers") or group)
     native.step = Mock(
         side_effect=lambda available: events.append("step")
         or dict(
@@ -425,3 +425,35 @@ def test_layer_plan_failure_uses_existing_fence_and_keeps_published_pins():
     assert protocol.fatal
     native.step.assert_not_called()
     worker._release.assert_not_called()
+
+
+def test_selected_attempt_reuses_one_read_group_across_reservations():
+    from copy import copy
+
+    worker, protocol, job, first = worker_fixture()
+    worker.owner_protocol = protocol
+    worker._answer = Mock()
+    worker.preparing = []
+    job.mixed_selected = True
+    first.mixed_prepared = True
+    first.reservation["handle"] = 1
+    first_native = first.reservation["batch"]
+    group = object()
+    first_native.use_layer_reads = Mock(return_value=group)
+    progress = dict(done=False, advanced=True, inflight_bytes=0,
+                    can_submit=True, remaining_l2_work=4)
+    first_native.step = Mock(return_value=progress)
+    second = copy(first)
+    second.index = 1
+    second.reservation = dict(first.reservation, handle=2)
+    second_native = SimpleNamespace(
+        use_layer_reads=Mock(return_value=group), step=Mock(return_value=progress))
+    second.reservation["batch"] = second_native
+    job.batches.append(second)
+    assert early.EarlyWorker._step(worker, job, first, 64)
+    assert early.EarlyWorker._step(worker, job, second, 64)
+    first_native.use_layer_reads.assert_called_once_with(None)
+    second_native.use_layer_reads.assert_called_once_with(group)
+    assert job.mixed_read_group is group
+    fresh = early.WorkerJob(job.key, job.blocks, attempt="retry", grant=job.grant + 1)
+    assert fresh.mixed_read_group is None

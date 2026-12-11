@@ -212,3 +212,47 @@ TEST_F(UCQueuedLayerReadTest, ShortLayerReadNeverPublishesThatLayer)
     EXPECT_FALSE(progress->Ready(1, 1));
     EXPECT_EQ(bytes->retiredBytes.load(), 3 * blockBytes);
 }
+
+
+TEST_F(UCQueuedLayerReadTest, SharedReadGroupPublishesFirstLayersAcrossIndependentParents)
+{
+    ASSERT_TRUE(Start().Success());
+    OpenStageGate gate(4);
+    std::vector<UC::Detail::TaskHandle> handles;
+    std::vector<std::shared_ptr<UC::Detail::ReadProgress>> credits;
+    for (size_t block = 0; block < blocks.size(); ++block) {
+        UC::Detail::TaskDesc task;
+        task.fullBlockRead = true;
+        task.readProgress = std::make_shared<UC::Detail::ReadProgress>();
+        credits.push_back(task.readProgress);
+        task.push_back({blocks[block], 0, {buffers[block].get()}});
+        auto handle = engine->Submit({UC::PosixStore::TransTask::Type::LOAD, std::move(task)});
+        ASSERT_TRUE(handle);
+        handles.push_back(handle.Value());
+    }
+    ASSERT_TRUE(gate.Wait(1));
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    std::vector<std::shared_ptr<UC::Detail::LayerReadProgress>> progress;
+    for (size_t block = 1; block < blocks.size(); ++block) {
+        auto replanned = engine->ReplanQueuedReads({handles[block]}, group);
+        ASSERT_TRUE(replanned);
+        ASSERT_EQ(replanned.Value().size(), 1);
+        progress.push_back(replanned.Value().front().progress);
+    }
+    gate.ReleaseFirst();
+    ASSERT_TRUE(gate.Wait(4));
+    for (size_t block = 1; block < blocks.size(); ++block) {
+        ASSERT_TRUE(WaitCount(*progress[block - 1], 1));
+        EXPECT_TRUE(progress[block - 1]->Ready(0, 0));
+        EXPECT_FALSE(progress[block - 1]->Ready(0, 1));
+        EXPECT_FALSE(engine->Check(handles[block]).Value());
+        EXPECT_EQ(credits[block]->retiredBytes.load(), 4096);
+    }
+    gate.ReleaseAll();
+    for (size_t block = 0; block < blocks.size(); ++block) {
+        ASSERT_TRUE(engine->Wait(handles[block]).Success());
+        EXPECT_EQ(credits[block]->retiredBytes.load(), blockBytes);
+        auto* data = static_cast<unsigned char*>(buffers[block].get());
+        EXPECT_TRUE(std::all_of(data, data + blockBytes, [block](auto c) { return c == 0x30 + block; }));
+    }
+}

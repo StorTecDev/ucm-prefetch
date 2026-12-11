@@ -47,10 +47,11 @@ public:
     }
     IoEngine* GetIoEngine() const { return ioEngine_; }
     Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
-        const std::vector<Detail::TaskHandle>& handles)
+        const std::vector<Detail::TaskHandle>& handles,
+        std::shared_ptr<Detail::LayerReadGroup> group = {})
     {
         if (ioEngine_ != &ioEngineAio_) { return std::vector<Detail::QueuedLayerRead>{}; }
-        return ioEngineAio_.ReplanQueuedReads(handles);
+        return ioEngineAio_.ReplanQueuedReads(handles, std::move(group));
     }
 
 private:

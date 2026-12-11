@@ -103,7 +103,8 @@ public:
     }
 
     Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
-        const std::vector<Detail::TaskHandle>& handles)
+        const std::vector<Detail::TaskHandle>& handles,
+        std::shared_ptr<Detail::LayerReadGroup> group = {})
     {
         std::lock_guard replanLock(replanMutex_);
         const auto layers = ioConfig_.layerBytes.empty() ? nShardPerBlock_ : ioConfig_.layerBytes.size();
@@ -150,6 +151,8 @@ public:
                     item.flags = O_RDONLY | O_DIRECT;
                     item.tag = handle;
                     item.sourceIndex = block;
+                    item.layerReadGroup = group;
+                    item.readLayer = layer;
                     item.callback = [this, task, child, shard = std::move(shard),
                                      slice = ReadSlice{progress, block, layer}](auto opened) {
                         OnOpenCallback<false>(task, child, shard, opened, slice);
@@ -358,6 +361,10 @@ private:
             task.flags = flags;
             task.tag = t->id;
             task.sourceIndex = i;
+            if constexpr (!dump) {
+                task.layerReadGroup = t->desc.layerReadGroup;
+                task.readLayer = shard.index;
+            }
             task.layerReplannable = !dump && t->desc.fullBlockRead && shard.index == 0 &&
                 shard.addrs.size() == 1 && shard.addrs.front();
             task.callback = [this, t, w, i](BlockOperator::OpenResult result) {

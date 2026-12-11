@@ -120,10 +120,11 @@ public:
             layout->DataFilePath(block, false));
     }
     Expected<std::vector<Detail::QueuedLayerRead>> ReplanQueuedReads(
-        const std::vector<Detail::TaskHandle>& handles) override
+        const std::vector<Detail::TaskHandle>& handles,
+        std::shared_ptr<Detail::LayerReadGroup> group = {}) override
     {
         if (!SupportsFullBlockRead()) { return std::vector<Detail::QueuedLayerRead>{}; }
-        return transMgr_.ReplanQueuedReads(handles);
+        return transMgr_.ReplanQueuedReads(handles, std::move(group));
     }
     size_t FullBlockReadBytes() const override { return diskBlockBytes_; }
     size_t PackedLayerBytes(size_t index) const override

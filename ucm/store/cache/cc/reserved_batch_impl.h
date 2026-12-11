@@ -22,6 +22,8 @@ class ReservedPrefetch::Batch final : public Early::Batch {
     bool mixedPrepared_{false};
     bool layerReads_{false};
     std::shared_ptr<Detail::LayerReadGroup> layerReadGroup_;
+    size_t firstLayerCursor_{0};
+    bool firstLayerReported_{false};
     std::vector<bool> preparedOwners_;
     std::vector<size_t> layerBlocks_;
     std::vector<size_t> layerBytes_;
@@ -41,7 +43,33 @@ class ReservedPrefetch::Batch final : public Early::Batch {
     std::deque<Transfer> transfers_;
 
     void Fail(Status status)
-    { if (status_.Success() && status.Failure()) { status_ = std::move(status); } }
+    {
+        if (status_.Success() && status.Failure()) {
+            status_ = std::move(status);
+            if (layerReadGroup_ && layerReadGroup_->Enabled()) { layerReadGroup_->Cancel(); }
+        }
+    }
+
+    bool MaySubmitLayer() const
+    {
+        return readLayer_ == 0 || !layerReadGroup_ ||
+            layerReadGroup_->GetState() == Detail::LayerReadGroup::State::OPEN;
+    }
+
+    void PublishFirstLayer(Reservation& r)
+    {
+        if (!layerReadGroup_ || !layerReadGroup_->Enabled() || firstLayerReported_ ||
+            status_.Failure() || discard_ || r.cancelled.load()) { return; }
+        // Pins protect a monotonic prefix. A blocked block is checked once per
+        // completion turn; confirmed blocks are never rescanned across turns.
+        while (firstLayerCursor_ < r.blocks.size()) {
+            auto view = r.Pin(firstLayerCursor_, 1).LayerView(0);
+            if (!view.Ready()) { return; }
+            ++firstLayerCursor_;
+        }
+        firstLayerReported_ = true;
+        layerReadGroup_->FirstLayerReady();
+    }
 
     void ReclaimCredit(Transfer& transfer)
     {
@@ -197,6 +225,9 @@ class ReservedPrefetch::Batch final : public Early::Batch {
             EarlyBufferPins::ReleaseEpoch(*owner_.buffer_) != progress_.waitEpoch;
         if (r->cancelled.load()) { Fail(Status::Error("reserved prefetch cancelled")); }
         if (!healthy_()) { Fail(Status::StoreUnhealthy()); }
+        if (layerReadGroup_ && layerReadGroup_->GetState() == Detail::LayerReadGroup::State::CANCELLED) {
+            Fail(Status::Error("mixed first-layer producer cancelled"));
+        }
         // A slow task at the FIFO head must not hide completed read credit in
         // later tasks. Resource reaping and READY retain their original order.
         for (auto& transfer : transfers_) {
@@ -237,6 +268,7 @@ class ReservedPrefetch::Batch final : public Early::Batch {
             Complete(*r);
             if (blocking) { break; }
         }
+        PublishFirstLayer(*r);
         try {
             if (status_.Success() && !discard_) {
                 Detail::TaskDesc task;
@@ -252,7 +284,7 @@ class ReservedPrefetch::Batch final : public Early::Batch {
                 // previous negative result is never trusted for allocation.
                 {
                 EarlyStats::Phase positioning{stats_->pinMs};
-                if (layerReads_ && LayerReadsPending()) {
+                if (layerReads_ && LayerReadsPending() && MaySubmitLayer()) {
                     submittedLayer = readLayer_;
                     task.layerReadGroup = layerReadGroup_;
                     const auto bytes = layerBytes_[readLayer_];
@@ -413,7 +445,7 @@ class ReservedPrefetch::Batch final : public Early::Batch {
         progress_.canSubmit = status_.Success() && !discard_ && !progress_.done &&
             (!progress_.waitingCapacity ||
              EarlyBufferPins::ReleaseEpoch(*owner_.buffer_) != progress_.waitEpoch) &&
-            (cursor_ < prefixShards_ || LayerReadsPending());
+            (cursor_ < prefixShards_ || (LayerReadsPending() && MaySubmitLayer()));
         if (progress_.done && status_.Failure()) { return status_; }
         return Early::Progress{progress_};
     }
@@ -553,8 +585,16 @@ public:
         if (group && layerReadGroup_ && group != layerReadGroup_) {
             return Status::InvalidParam("mixed read group changed after selection");
         }
-        if (layerReads_ || r->ready || progress_.done) { return Status::OK(); }
+        if (layerReads_) { return Status::OK(); }
         if (!group) { group = std::make_shared<Detail::LayerReadGroup>(); }
+        layerReadGroup_ = group;
+        if (r->ready || progress_.done) {
+            if (!firstLayerReported_ && group->Enabled()) {
+                firstLayerReported_ = true;
+                group->FirstLayerReady();
+            }
+            return Status::OK();
+        }
         std::vector<size_t> blocks, bytes;
         const auto layers = owner_.buffer_->LayerCount();
         size_t totalBytes = 0;
@@ -609,6 +649,7 @@ public:
         progress_.remainingL2Work -= std::min(progress_.remainingL2Work, newlyReady);
         cursor_ = prefixShards_;
         layerReads_ = true;
+        PublishFirstLayer(*r);
         return Status::OK();
     }
 
@@ -664,6 +705,7 @@ public:
     {
         std::lock_guard lock(mutex_);
         discard_ = true;
+        if (layerReadGroup_ && layerReadGroup_->Enabled()) { layerReadGroup_->Cancel(); }
     }
 
     Early::Progress Snapshot() override

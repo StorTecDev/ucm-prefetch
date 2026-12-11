@@ -442,7 +442,7 @@ def test_mixed_layer_h2d_completes_before_later_layers_are_read(tmp_path):
     batch = reservation["batch"]
     assert not batch.activate()["done"]
     assert batch.prepare_mixed() and batch.can_consume_partially
-    group = batch.use_layer_reads()
+    group = batch.use_layer_reads(first_layer_members=1)
     assert group is not None
     assert batch.use_layer_reads() is group
     assert batch.use_layer_reads(group) is group

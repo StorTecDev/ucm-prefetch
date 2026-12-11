@@ -144,6 +144,9 @@ def worker_fixture():
         _hit=early.EarlyWorker._hit,
         connector=SimpleNamespace(tp_rank=0),
     )
+    worker._prepare_mixed_read_plan = (
+        lambda job: early.EarlyWorker._prepare_mixed_read_plan(worker, job)
+    )
     protocol = owner_worker.OwnerWorker(
         worker, dict(ready=False, mixed_l1=True), "w0.0"
     )
@@ -382,7 +385,9 @@ def test_existing_data_thread_prepares_and_switches_only_selected_candidates(ena
     native = part.reservation["batch"]
     events = []
     native.prepare_mixed = Mock(side_effect=lambda: events.append("prepare") or True)
-    native.use_layer_reads = Mock(side_effect=lambda group: events.append("layers") or group)
+    native.use_layer_reads = Mock(
+        side_effect=lambda **kwargs: events.append("layers") or Mock()
+    )
     native.step = Mock(
         side_effect=lambda available: events.append("step")
         or dict(
@@ -451,9 +456,66 @@ def test_selected_attempt_reuses_one_read_group_across_reservations():
     second.reservation["batch"] = second_native
     job.batches.append(second)
     assert early.EarlyWorker._step(worker, job, first, 64)
+    second_native.use_layer_reads.assert_called_once_with(group)
+    second_native.step.assert_not_called()
     assert early.EarlyWorker._step(worker, job, second, 64)
-    first_native.use_layer_reads.assert_called_once_with(None)
+    first_native.use_layer_reads.assert_called_once_with(first_layer_members=2)
     second_native.use_layer_reads.assert_called_once_with(group)
     assert job.mixed_read_group is group
     fresh = early.WorkerJob(job.key, job.blocks, attempt="retry", grant=job.grant + 1)
     assert fresh.mixed_read_group is None
+
+
+@pytest.mark.parametrize("completed_first", [False, True])
+def test_first_layer_gate_counts_every_protected_reservation(completed_first):
+    from copy import copy
+
+    worker, _, job, first = worker_fixture()
+    second = copy(first)
+    group = Mock()
+    first.done = completed_first
+    first.reservation["batch"].use_layer_reads = Mock(return_value=group)
+    second.reservation = dict(first.reservation, batch=SimpleNamespace(
+        use_layer_reads=Mock(return_value=group)))
+    job.batches.append(second)
+    worker._prepare_mixed_read_plan(job)
+    first.reservation["batch"].use_layer_reads.assert_called_once_with(
+        first_layer_members=2)
+    second.reservation["batch"].use_layer_reads.assert_called_once_with(group)
+    assert all(part.mixed_layer_plan for part in job.batches)
+    group.cancel.assert_not_called()
+
+
+def test_first_layer_plan_failure_cancels_previously_registered_members():
+    from copy import copy
+
+    worker, _, job, first = worker_fixture()
+    group = Mock()
+    first.reservation["batch"].use_layer_reads = Mock(return_value=group)
+    second = copy(first)
+    second.reservation = dict(first.reservation, batch=SimpleNamespace(
+        use_layer_reads=Mock(side_effect=RuntimeError("replan failed"))))
+    job.batches.append(second)
+    with pytest.raises(RuntimeError, match="replan failed"):
+        worker._prepare_mixed_read_plan(job)
+    group.cancel.assert_called_once_with()
+    assert first.mixed_layer_plan and not second.mixed_layer_plan
+
+
+def test_opened_first_layer_gate_returns_work_to_existing_admission_queue():
+    worker, protocol, job, part = worker_fixture()
+    worker.owner_protocol = protocol
+    worker._answer = Mock()
+    worker.preparing = []
+    job.mixed_selected = True
+    part.mixed_prepared = part.mixed_layer_plan = True
+    part.can_submit = False
+    part.reservation["handle"] = 1
+    native = part.reservation["batch"]
+    native.step = Mock(return_value=dict(
+        done=False, advanced=True, inflight_bytes=0, can_submit=True,
+        remaining_l2_work=4))
+    assert early.EarlyWorker._step(worker, job, part, 0)
+    assert worker.preparing == [(job, part)]
+    assert early.EarlyWorker._step(worker, job, part, 0)
+    assert worker.preparing == [(job, part)]

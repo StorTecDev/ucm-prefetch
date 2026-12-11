@@ -142,7 +142,8 @@ void BindOperations(pybind11::module_& module)
         return provider.WaitRelease(epoch, std::min(milliseconds, 1000u));
     });
     py::class_<Detail::LayerReadGroup, std::shared_ptr<Detail::LayerReadGroup>>(
-        module, "EarlyLayerReadGroup");
+        module, "EarlyLayerReadGroup")
+        .def("cancel", &Detail::LayerReadGroup::Cancel, py::call_guard<py::gil_scoped_release>());
     py::class_<BoundBatch>(module, "EarlyBatch")
         .def("activate", [](BoundBatch& b) {
             UC::Early::Progress progress;
@@ -168,9 +169,9 @@ void BindOperations(pybind11::module_& module)
             py::gil_scoped_release release;
             return ValueOrThrow<NotFoundError, UnhealthyError>(b.batch->PrepareMixed());
         })
-        .def("use_layer_reads", [](BoundBatch& b, std::shared_ptr<Detail::LayerReadGroup> group) {
+        .def("use_layer_reads", [](BoundBatch& b, std::shared_ptr<Detail::LayerReadGroup> group, size_t firstLayerMembers) {
             if (!group) { group = b.readGroup; }
-            if (!group) { group = std::make_shared<Detail::LayerReadGroup>(); }
+            if (!group) { group = std::make_shared<Detail::LayerReadGroup>(firstLayerMembers); }
             if (b.readGroup && group != b.readGroup) {
                 throw std::runtime_error("mixed read group changed after selection");
             }
@@ -180,11 +181,18 @@ void BindOperations(pybind11::module_& module)
             b.readGroup = group;
             {
                 py::gil_scoped_release release;
-                auto status = b.batch->UseLayerReads(group);
-                if (status.Failure()) { throw std::runtime_error(status.ToString()); }
+                try {
+                    auto status = b.batch->UseLayerReads(group);
+                    if (status.Failure()) { throw std::runtime_error(status.ToString()); }
+                } catch (...) {
+                    // The first member can fail before Python receives the group.
+                    // Retained backend descriptors still need a terminal wakeup.
+                    group->Cancel();
+                    throw;
+                }
             }
             return group;
-        }, py::arg("group") = nullptr)
+        }, py::arg("group") = nullptr, py::arg("first_layer_members") = 0)
         .def_property_readonly("can_consume_partially", [](const BoundBatch& b) {
             py::gil_scoped_release release;
             return b.batch->CanConsumePartially();

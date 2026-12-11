@@ -1016,6 +1016,28 @@ class EarlyWorker:
         chosen = {batch for _, batch in self.selected}
         self.preparing = [item for item in self.preparing if item[1] not in chosen]
 
+    def _prepare_mixed_read_plan(self, job):
+        """Gate later-layer I/O until this attempt's entire first layer is ready."""
+        parts = [part for part in job.batches if not part.discarded]
+        if not parts:
+            raise RuntimeError("selected mixed attempt has no protected producers")
+        try:
+            for part in parts:
+                if part.mixed_layer_plan:
+                    continue
+                capability = part.reservation["batch"]
+                if job.mixed_read_group is None:
+                    job.mixed_read_group = capability.use_layer_reads(
+                        first_layer_members=len(parts)
+                    )
+                else:
+                    capability.use_layer_reads(job.mixed_read_group)
+                part.mixed_layer_plan = True
+        except Exception:
+            if job.mixed_read_group is not None:
+                job.mixed_read_group.cancel()
+            raise
+
     def _step(self, job, batch, available):
         # All backend calls are outside the worker condition. A Step either
         # advances bounded work or checks completion; it never waits on healthy
@@ -1028,8 +1050,7 @@ class EarlyWorker:
             if job.mixed_selected and not batch.mixed_layer_plan:
                 # Selection only signals this existing producer thread. Model
                 # metadata binding must not wait for a backend submission lock.
-                job.mixed_read_group = capability.use_layer_reads(job.mixed_read_group)
-                batch.mixed_layer_plan = True
+                self._prepare_mixed_read_plan(job)
             if not batch.started:
                 batch.started = True
                 log.info(
@@ -1066,6 +1087,7 @@ class EarlyWorker:
                         time.monotonic_ns(),
                     )
                 was_waiting = batch.waiting_capacity
+                was_can_submit = batch.can_submit
                 if job.deferred and waiting != was_waiting:
                     self.control.send(
                         dict(
@@ -1080,7 +1102,11 @@ class EarlyWorker:
                 batch.wait_epoch = stats.get("wait_epoch", 0)
                 batch.inflight_bytes = stats["inflight_bytes"]
                 batch.can_submit = stats["can_submit"] and not batch.discarded
-                if was_waiting and batch.can_submit:
+                if batch.can_submit and (
+                    was_waiting or (job.mixed_selected and not was_can_submit)
+                ):
+                    # A sibling reservation may open the first-layer gate. Put
+                    # resumed work back through the unchanged HRRN selection.
                     # Check(0) can observe an epoch and enable a retry, but only
                     # a successful allocator turn ends resource waiting.
                     if (job, batch) not in self.preparing:

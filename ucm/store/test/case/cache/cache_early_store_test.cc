@@ -2172,7 +2172,8 @@ TEST(UCCacheEarlyStoreTest, QueuedLayersPublishProtectedDataWithoutCompletingPar
     ASSERT_TRUE(reservation.batch->Step(2 * config.blockSize));
     ASSERT_EQ(submitted.size(), 2);
     ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
-    ASSERT_TRUE(reservation.batch->UseLayerReads().Success());
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    ASSERT_TRUE(reservation.batch->UseLayerReads(group).Success());
     auto* buffer = manager.GetTransBuffer();
     auto first = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
     auto peer = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(*buffer, blocks[0], 0);
@@ -2185,6 +2186,7 @@ TEST(UCCacheEarlyStoreTest, QueuedLayersPublishProtectedDataWithoutCompletingPar
             backend.layers->Complete(block, layer);
         }
         ASSERT_TRUE(reservation.batch->Step(0));
+        EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::OPEN);
         EXPECT_TRUE(first.Ready());
         EXPECT_TRUE(peer.Ready());
         EXPECT_EQ(last.Ready(), layer == 2);
@@ -2196,5 +2198,108 @@ TEST(UCCacheEarlyStoreTest, QueuedLayersPublishProtectedDataWithoutCompletingPar
     parentComplete = true;
     ASSERT_TRUE(reservation.batch->Step(0).Value().done);
     EXPECT_EQ(reservation.batch->Snapshot().completedReadBytes, 2 * config.blockSize);
+    early.Release(reservation.handle);
+}
+
+
+TEST(UCCacheEarlyStoreTest, FirstLayerGateSpansReservationsAndReusesCompletionCredit)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 3 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    std::array<UC::Detail::BlockId, 2> blocks{};
+    blocks[1][0] = std::byte{1};
+    EXPECT_CALL(backend, LookupOnPrefix).Times(2).WillRepeatedly(testing::Invoke(
+        [](const UC::Detail::BlockId*, size_t) { return ssize_t{0}; }));
+    std::vector<UC::Detail::TaskDesc> submitted;
+    std::array<bool, 2> firstComplete{false, false};
+    EXPECT_CALL(backend, Load).Times(6).WillRepeatedly(testing::Invoke(
+        [&](UC::Detail::TaskDesc task) {
+            EXPECT_FALSE(task.fullBlockRead);
+            EXPECT_EQ(task.size(), 1);
+            std::memset(task[0].addrs[0], int(0x40 + task[0].index), config.shardSize);
+            submitted.push_back(std::move(task));
+            return UC::Detail::TaskHandle{submitted.size()};
+        }));
+    EXPECT_CALL(backend, Check).WillRepeatedly(testing::Invoke([&](auto handle) {
+        return handle > 2 || firstComplete[handle - 1];
+    }));
+    EXPECT_CALL(backend, Wait).Times(6).WillRepeatedly(testing::Return(UC::Status::OK()));
+    auto first = early.Reserve(&blocks[0], 1, true).Value();
+    auto second = early.Reserve(&blocks[1], 1, true).Value();
+    ASSERT_TRUE(first.batch->Activate());
+    ASSERT_TRUE(second.batch->Activate());
+    ASSERT_TRUE(first.batch->PrepareMixed().Value());
+    ASSERT_TRUE(second.batch->PrepareMixed().Value());
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(2);
+    ASSERT_TRUE(first.batch->UseLayerReads(group).Success());
+    ASSERT_TRUE(second.batch->UseLayerReads(group).Success());
+    ASSERT_TRUE(first.batch->Step(config.shardSize));
+    ASSERT_TRUE(second.batch->Step(config.shardSize));
+    ASSERT_EQ(submitted.size(), 2);
+    ASSERT_FALSE(first.batch->Step(config.blockSize).Value().canSubmit);
+    firstComplete[0] = true;
+    auto progress = first.batch->Step(config.blockSize).Value();
+    EXPECT_EQ(progress.inflightBytes, 0);
+    EXPECT_EQ(progress.completedReadBytes, config.shardSize);
+    EXPECT_FALSE(progress.canSubmit);
+    EXPECT_EQ(submitted.size(), 2);
+    EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::WAITING);
+    auto ready = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), blocks[0], 0);
+    auto future = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), blocks[0], 2);
+    EXPECT_TRUE(ready.Ready());
+    EXPECT_FALSE(future.Ready());
+    firstComplete[1] = true;
+    EXPECT_TRUE(second.batch->Step(0).Value().canSubmit);
+    EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::OPEN);
+    for (size_t layer = 1; layer < 3; ++layer) {
+        ASSERT_TRUE(first.batch->Step(config.shardSize));
+        ASSERT_TRUE(second.batch->Step(config.shardSize));
+    }
+    EXPECT_TRUE(first.batch->Step(0).Value().done);
+    EXPECT_TRUE(second.batch->Step(0).Value().done);
+    ASSERT_EQ(submitted.size(), 6);
+    for (size_t index = 0; index < submitted.size(); ++index) {
+        EXPECT_EQ(submitted[index][0].index, index / 2);
+    }
+    EXPECT_TRUE(future.Ready());
+    EXPECT_EQ(first.batch->Snapshot().result.l2ReadBytes, config.blockSize);
+    EXPECT_EQ(second.batch->Snapshot().result.l2ReadBytes, config.blockSize);
+    early.Release(first.handle);
+    early.Release(second.handle);
+}
+
+TEST(UCCacheEarlyStoreTest, FirstLayerGateCancellationCannotPublishUnsubmittedData)
+{
+    Backend backend;
+    auto config = BatchConfig(&backend);
+    config.blockSize = 2 * config.shardSize;
+    config.cacheFullBlockL1 = config.cacheFullBlockLoad = true;
+    UC::CacheStore::BufferManager manager;
+    ASSERT_TRUE(manager.Setup(config).Success());
+    UC::CacheStore::ReservedPrefetch early(
+        &manager, &backend, config.blockSize, config.blockSize, 1000, true);
+    UC::Detail::BlockId block{};
+    EXPECT_CALL(backend, LookupOnPrefix).WillOnce(testing::Return(ssize_t{0}));
+    EXPECT_CALL(backend, Load).Times(0);
+    auto reservation = early.Reserve(&block, 1, true).Value();
+    ASSERT_TRUE(reservation.batch->Activate());
+    ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    ASSERT_TRUE(reservation.batch->UseLayerReads(group).Success());
+    auto reader = UC::CacheStore::EarlyBufferPins::AcquireProtectedLayer(
+        *manager.GetTransBuffer(), block, 0);
+    ASSERT_TRUE(reader);
+    reservation.batch->Discard();
+    EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::CANCELLED);
+    EXPECT_FALSE(reservation.batch->Step(config.blockSize));
+    EXPECT_FALSE(reader.Ready());
     early.Release(reservation.handle);
 }

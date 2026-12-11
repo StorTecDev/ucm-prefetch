@@ -231,7 +231,7 @@ TEST_F(UCQueuedLayerReadTest, SharedReadGroupPublishesFirstLayersAcrossIndepende
         handles.push_back(handle.Value());
     }
     ASSERT_TRUE(gate.Wait(1));
-    auto group = std::make_shared<UC::Detail::LayerReadGroup>();
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(blocks.size() - 1);
     std::vector<std::shared_ptr<UC::Detail::LayerReadProgress>> progress;
     for (size_t block = 1; block < blocks.size(); ++block) {
         auto replanned = engine->ReplanQueuedReads({handles[block]}, group);
@@ -240,14 +240,16 @@ TEST_F(UCQueuedLayerReadTest, SharedReadGroupPublishesFirstLayersAcrossIndepende
         progress.push_back(replanned.Value().front().progress);
     }
     gate.ReleaseFirst();
-    ASSERT_TRUE(gate.Wait(4));
     for (size_t block = 1; block < blocks.size(); ++block) {
         ASSERT_TRUE(WaitCount(*progress[block - 1], 1));
         EXPECT_TRUE(progress[block - 1]->Ready(0, 0));
         EXPECT_FALSE(progress[block - 1]->Ready(0, 1));
         EXPECT_FALSE(engine->Check(handles[block]).Value());
         EXPECT_EQ(credits[block]->retiredBytes.load(), 4096);
+        EXPECT_EQ(group->GetState(), UC::Detail::LayerReadGroup::State::WAITING);
+        group->FirstLayerReady();
     }
+    ASSERT_TRUE(gate.Wait(4));
     gate.ReleaseAll();
     for (size_t block = 0; block < blocks.size(); ++block) {
         ASSERT_TRUE(engine->Wait(handles[block]).Success());

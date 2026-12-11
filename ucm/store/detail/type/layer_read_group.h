@@ -17,8 +17,9 @@ public:
     using Wake = std::function<void(bool)>;
 
     explicit LayerReadGroup(size_t members = 0)
-        : remaining_(members), state_(members ? State::WAITING : State::OPEN) {}
+        : enabled_(members != 0), remaining_(members), state_(members ? State::WAITING : State::OPEN) {}
 
+    bool Enabled() const { return enabled_; }
     State GetState() const { return state_.load(std::memory_order_acquire); }
 
     bool Subscribe(Wake wake)
@@ -57,6 +58,7 @@ public:
     }
 
 private:
+    const bool enabled_;
     std::mutex mutex_;
     size_t remaining_;
     std::atomic<State> state_;

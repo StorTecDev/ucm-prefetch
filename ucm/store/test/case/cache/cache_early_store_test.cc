@@ -1846,7 +1846,9 @@ TEST(UCCacheEarlyStoreTest, MixedLayersReuseWholeBlockPinsAndPublishActualLayerC
     ASSERT_TRUE(reservation.batch->PrepareMixed().Value());
     ASSERT_TRUE(reservation.batch->CanConsumePartially());
     EXPECT_EQ(reservation.batch->Snapshot().result.l2ReadBytes, 0);
+    EXPECT_EQ(reservation.batch->ReadUnitBytes(), config.blockSize);
     ASSERT_TRUE(reservation.batch->UseLayerReads(group).Success());
+    EXPECT_EQ(reservation.batch->ReadUnitBytes(), config.shardSize);
     EXPECT_TRUE(reservation.batch->UseLayerReads(group).Success());
     EXPECT_TRUE(reservation.batch->UseLayerReads(
         std::make_shared<UC::Detail::LayerReadGroup>()).Failure());

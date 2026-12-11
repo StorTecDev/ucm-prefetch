@@ -47,6 +47,7 @@ public:
     // Preparation owns no new admission authority and submits no I/O.
     virtual Expected<bool> PrepareMixed() { return false; }
     virtual Status UseLayerReads(std::shared_ptr<Detail::LayerReadGroup> group = {}) { return Status::Error("mixed layer reads unsupported"); }
+    virtual size_t ReadUnitBytes() const { return shardBytes; }
     // Installed by the existing health wrapper before publication to Python.
     void SetHealthGuard(std::function<bool()> healthy) { healthy_ = std::move(healthy); }
 };

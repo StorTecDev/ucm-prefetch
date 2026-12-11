@@ -662,6 +662,12 @@ public:
         return Status::OK();
     }
 
+    size_t ReadUnitBytes() const override
+    {
+        std::lock_guard lock(mutex_);
+        return LayerReadsPending() ? layerBytes_[readLayer_] : shardBytes;
+    }
+
     bool CanConsumePartially() const override
     {
         std::lock_guard lock(mutex_);

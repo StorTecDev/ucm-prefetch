@@ -1197,7 +1197,15 @@ class EarlyWorker:
                         if self.io_limit:
                             window = min(window, self.io_limit)
                         available = window - inflight
-                        enough = available >= capability.shard_bytes
+                        # Deferred later layers retain whole-block credit. A
+                        # first-layer completion must permit another layer read,
+                        # even when it cannot yet finance a whole block.
+                        read_unit_bytes = (
+                            capability.read_unit_bytes
+                            if job.mixed_selected and batch.mixed_layer_plan
+                            else capability.shard_bytes
+                        )
+                        enough = available >= read_unit_bytes
                         if (
                             enough
                             and self.min_submit_reads > 1
@@ -1205,7 +1213,7 @@ class EarlyWorker:
                             and (not job.deferred or batch.activated)
                         ):
                             target = min(
-                                window, self.min_submit_reads * capability.shard_bytes
+                                window, self.min_submit_reads * read_unit_bytes
                             )
                             if available < target:
                                 now = time.monotonic()

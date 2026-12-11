@@ -749,3 +749,57 @@ def test_completed_credit_is_coalesced_but_bounded_in_time(worker, monkeypatch, 
 def test_invalid_coalescing_config_rejected_before_threads(config):
     with pytest.raises(ValueError, match="early_prefetch_"):
         early.EarlyWorker(SimpleNamespace(store=Mock(), launch_config=config), Control)
+
+
+@pytest.mark.parametrize("minimum", [1, 8])
+def test_mixed_first_layer_can_use_credit_smaller_than_a_whole_block(worker, minimum):
+    drain = threading.Event()
+    submissions = []
+
+    class LayerCapability(Capability):
+        shard_bytes = window_bytes = 8
+        read_unit_bytes = 1
+
+        def __init__(self):
+            super().__init__(16)
+            self.retired = 0
+
+        def step(self, available):
+            if drain.is_set():
+                self.pending = self.work = 0
+            retired, self.retired = self.retired, 0
+            self.pending -= retired
+            self.work -= retired
+            count = min(available, self.work - self.pending)
+            if count:
+                self.pending += count
+                self.reads += count
+                submissions.append(count)
+            return dict(
+                done=self.work == 0, advanced=bool(retired or count),
+                inflight_bytes=self.pending, can_submit=self.work > self.pending,
+                remaining_l2_work=self.work, total_hit_blocks=self.hit,
+                l2_read_bytes=self.reads, l2_read_shards=self.reads,
+                capacity_truncated=False,
+            )
+
+    cap = LayerCapability()
+    with worker.condition:
+        worker.min_submit_reads, worker.submit_max_wait_ms = minimum, 1
+        job, batch = enqueue(worker, "mixed-credit", 1, cap)
+        job.mixed_selected = True
+        batch.mixed_prepared = batch.mixed_layer_plan = True
+        worker.condition.notify_all()
+    try:
+        wait(lambda: submissions == [8])
+        with worker.condition:
+            cap.retired = 1
+            worker.condition.notify_all()
+        wait(lambda: len(submissions) == 2)
+        assert submissions == [8, 1]
+        assert cap.pending == cap.window_bytes
+    finally:
+        drain.set()
+        with worker.condition:
+            worker.condition.notify_all()
+        wait(lambda: job.ready)

@@ -193,6 +193,10 @@ void BindOperations(pybind11::module_& module)
             }
             return group;
         }, py::arg("group") = nullptr, py::arg("first_layer_members") = 0)
+        .def_property_readonly("read_unit_bytes", [](const BoundBatch& b) {
+            py::gil_scoped_release release;
+            return b.batch->ReadUnitBytes();
+        })
         .def_property_readonly("can_consume_partially", [](const BoundBatch& b) {
             py::gil_scoped_release release;
             return b.batch->CanConsumePartially();

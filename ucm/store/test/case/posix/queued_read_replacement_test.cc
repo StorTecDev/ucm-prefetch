@@ -352,3 +352,93 @@ TEST_P(UCQueuedReadReplacementTest, WrongLayerIdentityLeavesOriginalsUntouched)
 }
 
 INSTANTIATE_TEST_SUITE_P(ReadQueueModes, UCQueuedReadReplacementTest, testing::Values(0, 2));
+
+TEST_P(UCQueuedReadReplacementTest, FirstLayerGateWaitsForEveryReservationWithoutBlockingOtherReads)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(2);
+    auto a = Plan(1, 0, 10, 3, group);
+    auto b = Plan(2, 1, 20, 3, group);
+    std::list<Operator::OpenTask> tasks;
+    for (auto& layer : a.layers) { tasks.splice(tasks.end(), layer); }
+    for (auto& layer : b.layers) { tasks.splice(tasks.end(), layer); }
+    queue->Submit(std::move(tasks));
+    queue->Submit({Task(3, 2, 30)});
+    Start();
+    ASSERT_TRUE(results->Wait(3));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 30}));
+    group->FirstLayerReady();
+    queue->Submit({Task(4, 3, 40)});
+    ASSERT_TRUE(results->Wait(4));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 30, 40}));
+    group->FirstLayerReady();
+    ASSERT_TRUE(results->Wait(8));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 30, 40, 11, 21, 12, 22}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, CancelDeferredTagCompletesEachDescriptorOnce)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto a = Plan(1, 0, 10, 3, group);
+    auto b = Plan(2, 1, 20, 3, group);
+    std::list<Operator::OpenTask> tasks;
+    for (auto& layer : a.layers) { tasks.splice(tasks.end(), layer); }
+    for (auto& layer : b.layers) { tasks.splice(tasks.end(), layer); }
+    queue->Submit(std::move(tasks));
+    queue->CancelQueued(1);
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12}));
+    group->Cancel();
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12, 21, 22}));
+    group->Cancel();
+    group->FirstLayerReady();
+    Start();
+    ASSERT_TRUE(results->Wait(6));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12, 21, 22, 20}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, ReplannedFutureLayersStayDeferredAfterFirstLayerDequeues)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(1, 0, 100), Task(2, 1, 200), Task(3, 2, 30)});
+    std::vector<Operator::ReadReplacement> plans;
+    plans.push_back(Plan(1, 0, 10, 2, group));
+    plans.push_back(Plan(2, 1, 20, 2, group));
+    ASSERT_EQ(queue->ReplaceQueuedReads(plans).Value(), 2);
+    Start();
+    ASSERT_TRUE(results->Wait(3));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 30}));
+    group->FirstLayerReady();
+    ASSERT_TRUE(results->Wait(5));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 30, 11, 21}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, CancelledGateRejectsLateReadsOutsideQueueLock)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    group->Cancel();
+    auto plan = Plan(1, 0, 10, 2, group);
+    std::list<Operator::OpenTask> tasks;
+    for (auto& layer : plan.layers) { tasks.splice(tasks.end(), layer); }
+    for (auto& task : tasks) {
+        auto callback = task.callback;
+        task.callback = [&, callback](auto opened) {
+            EXPECT_EQ(opened.error, ECANCELED);
+            queue->CancelQueued(999);
+            callback(opened);
+        };
+    }
+    queue->Submit(std::move(tasks));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, GateNotificationAfterQueueShutdownDoesNotAccessDeadOwner)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto plan = Plan(1, 0, 10, 2, group);
+    std::list<Operator::OpenTask> tasks;
+    for (auto& layer : plan.layers) { tasks.splice(tasks.end(), layer); }
+    queue->Submit(std::move(tasks));
+    queue->CancelQueued(1);
+    queue.reset();
+    group->FirstLayerReady();
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11}));
+}

@@ -110,6 +110,10 @@ public:
 
     ~BlockOperator()
     {
+        {
+            std::lock_guard lock(gateTarget_->mutex);
+            gateTarget_->owner = nullptr;
+        }
         stop_ = true;
         {
             std::lock_guard<std::mutex> lock{openQueue_.mutex};
@@ -137,20 +141,28 @@ public:
     }
     void Submit(std::list<OpenTask>&& tasks)
     {
-        auto& q = openQueue_;
-        std::lock_guard<std::mutex> lock{q.mutex};
-        if (!tasks.empty() && tasks.front().layerReadGroup) {
-            auto& target = writeInflightLimit_ == 0 ? q.queue : readQueue_;
-            InsertLayerReads(target, tasks, target.end());
-        } else if (writeInflightLimit_ == 0) {
-            q.queue.splice(q.queue.end(), tasks);
-        } else {
-            while (!tasks.empty()) {
-                auto& target = tasks.front().activated ? q.queue : readQueue_;
-                target.splice(target.end(), tasks, tasks.begin());
+        std::list<OpenTask> rejected;
+        {
+            auto& q = openQueue_;
+            std::lock_guard<std::mutex> lock{q.mutex};
+            if (!tasks.empty() && tasks.front().layerReadGroup) {
+                PrepareLayerGate(tasks.front().layerReadGroup);
+                StageLayerReads(tasks, rejected);
             }
+            if (!tasks.empty() && tasks.front().layerReadGroup) {
+                auto& target = writeInflightLimit_ == 0 ? q.queue : readQueue_;
+                InsertLayerReads(target, tasks, target.end());
+            } else if (writeInflightLimit_ == 0) {
+                q.queue.splice(q.queue.end(), tasks);
+            } else {
+                while (!tasks.empty()) {
+                    auto& target = tasks.front().activated ? q.queue : readQueue_;
+                    target.splice(target.end(), tasks, tasks.begin());
+                }
+            }
+            q.cv.notify_all();
         }
-        q.cv.notify_all();
+        RejectLayerReads(rejected);
     }
     void Submit(CommitTask&& task)
     {
@@ -196,10 +208,11 @@ public:
         // Allocate before touching the queue. Once a range is claimed, list
         // splices cannot fail and no callback can observe both read plans.
         std::vector<std::list<OpenTask>> layers(layerCount);
-        std::list<OpenTask> retired;
+        std::list<OpenTask> retired, rejected;
         size_t count = 0;
         {
             std::lock_guard<std::mutex> lock{openQueue_.mutex};
+            PrepareLayerGate(group);
             for (auto* queue : {&openQueue_.queue, &readQueue_}) {
                 auto predecessor = queue->end();
                 bool found = false, atFront = false;
@@ -231,16 +244,98 @@ public:
                 const auto position = atFront ? queue->begin() : std::next(predecessor);
                 std::list<OpenTask> incoming;
                 for (auto& layer : layers) { incoming.splice(incoming.end(), layer); }
+                StageLayerReads(incoming, rejected);
                 InsertLayerReads(*queue, incoming, position);
             }
             if (count) { openQueue_.cv.notify_all(); }
         }
+        RejectLayerReads(rejected);
         // Replacement callbacks inherit the original completion obligation.
         // Invoking an old callback here would either fail or complete it twice.
         return count;
     }
 
 private:
+    struct GateTarget {
+        std::mutex mutex;
+        BlockOperator* owner;
+        explicit GateTarget(BlockOperator* value) : owner(value) {}
+    };
+
+    struct DeferredLayers {
+        std::shared_ptr<Detail::LayerReadGroup> group;
+        std::list<OpenTask> tasks;
+    };
+
+    static void RejectLayerReads(std::list<OpenTask>& tasks)
+    {
+        for (auto& task : tasks) {
+            if (task.callback) { task.callback(OpenResult{-1, ECANCELED}); }
+        }
+    }
+
+    void PrepareLayerGate(const std::shared_ptr<Detail::LayerReadGroup>& group)
+    {
+        if (!group || group->GetState() != Detail::LayerReadGroup::State::WAITING ||
+            deferredLayers_.count(group.get())) { return; }
+        // Allocate and subscribe before replacing any original descriptor.
+        auto inserted = deferredLayers_.emplace(group.get(), DeferredLayers{group, {}}).first;
+        try {
+            std::weak_ptr<GateTarget> target = gateTarget_;
+            const auto key = group.get();
+            if (!group->Subscribe([target, key](bool cancelled) {
+                    std::list<OpenTask> rejected;
+                    if (auto live = target.lock()) {
+                        std::lock_guard lock(live->mutex);
+                        if (live->owner) { rejected = live->owner->ReleaseLayerGate(key, cancelled); }
+                    }
+                    RejectLayerReads(rejected);
+                })) {
+                deferredLayers_.erase(inserted);
+            }
+        } catch (...) {
+            deferredLayers_.erase(inserted);
+            throw;
+        }
+    }
+
+    void StageLayerReads(std::list<OpenTask>& incoming, std::list<OpenTask>& rejected)
+    {
+        for (auto it = incoming.begin(); it != incoming.end();) {
+            const auto& group = it->layerReadGroup;
+            if (!group) { ++it; continue; }
+            if (group->GetState() == Detail::LayerReadGroup::State::CANCELLED) {
+                rejected.splice(rejected.end(), incoming, it++);
+                continue;
+            }
+            auto held = deferredLayers_.find(group.get());
+            if (it->readLayer && held != deferredLayers_.end()) {
+                held->second.tasks.splice(held->second.tasks.end(), incoming, it++);
+            } else { ++it; }
+        }
+    }
+
+    std::list<OpenTask> ReleaseLayerGate(Detail::LayerReadGroup* key, bool cancelled)
+    {
+        std::list<OpenTask> rejected;
+        std::lock_guard lock(openQueue_.mutex);
+        auto held = deferredLayers_.find(key);
+        if (held == deferredLayers_.end()) { return rejected; }
+        if (cancelled) { rejected.splice(rejected.end(), held->second.tasks); }
+        else {
+            // Deferred work never occupies an open worker. Re-enter the normal
+            // queue only after all first-layer producers have actually finished.
+            auto& target = writeInflightLimit_ == 0 ? openQueue_.queue : readQueue_;
+            held->second.tasks.sort([](const auto& left, const auto& right) {
+                return left.readLayer < right.readLayer;
+            });
+            InsertLayerReads(target, held->second.tasks, target.end());
+        }
+        deferredLayers_.erase(held);
+        openQueue_.cv.notify_all();
+        return rejected;
+    }
+
     static void InsertLayerReads(std::list<OpenTask>& queue, std::list<OpenTask>& incoming,
                                  std::list<OpenTask>::iterator fallback)
     {
@@ -280,6 +375,13 @@ public:
                     } else {
                         ++it;
                     }
+                }
+            }
+            for (auto& [group, held] : deferredLayers_) {
+                auto& tasks = held.tasks;
+                for (auto it = tasks.begin(); it != tasks.end();) {
+                    if (it->tag == tag) { purged.splice(purged.end(), tasks, it++); }
+                    else { ++it; }
                 }
             }
         }
@@ -378,6 +480,8 @@ private:
     TaskQueue<OpenTask> openQueue_;
     // Protected by openQueue_.mutex; legacy FIFO remains unchanged when disabled.
     std::list<OpenTask> readQueue_;
+    std::shared_ptr<GateTarget> gateTarget_ = std::make_shared<GateTarget>(this);
+    std::map<Detail::LayerReadGroup*, DeferredLayers> deferredLayers_;
     size_t writeInflightLimit_{0};
     size_t writesInFlight_{0};
     size_t readsSinceWrite_{0};

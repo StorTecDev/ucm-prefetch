@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "layer_read_group.h"
+
 namespace UC::Detail {
 
 using BlockId = std::array<std::byte, 16>; /* 16-byte block hash */
@@ -56,9 +58,6 @@ struct Shard {
     std::vector<void*> addrs; /* Tensor or host-slice addresses */
 };
 
-// Shared only by reservations of one selected mixed attempt. Its lifetime
-// prevents a later attempt from reusing a still-queued ordering identity.
-struct LayerReadGroup {};
 
 // I/O budget only; retired bytes do not imply success, READY or task reaping.
 // Each read retires once after physical completion or a terminal pre-submit failure.

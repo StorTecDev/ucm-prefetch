@@ -270,3 +270,15 @@ through the cache owner while retaining the parent task and lease. Companion
 POSIX cases reject missing completion proof without changing queued work and
 ensure short reads never publish readiness. Byte retirement remains separate
 from successful data completion.
+
+
+### Mixed first-layer gate queue position
+
+A first-layer gate can hold an admitted request's later-layer reads while ordinary
+reads continue. Releasing the gate must retain those descriptors' admission
+position rather than place them behind every later arrival. Replacement descriptors
+inherit their original queue order; already-dequeued I/O remains untouched.
+`UCQueuedReadReplacementTest` covers direct and replanned reads, reverse gate
+release, existing layer-merged work, and cancellation without duplicate callbacks
+in both read/write queue modes. These ordering checks do not establish end-to-end
+performance gains or change the first-layer readiness proof.

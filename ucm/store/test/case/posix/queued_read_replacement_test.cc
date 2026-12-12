@@ -442,3 +442,94 @@ TEST_P(UCQueuedReadReplacementTest, GateNotificationAfterQueueShutdownDoesNotAcc
     group->FirstLayerReady();
     EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11}));
 }
+
+TEST_P(UCQueuedReadReplacementTest, ReplannedGateRetainsItsPlaceAheadOfLaterReads)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(9, 9, 9), Task(1, 0, 100)});
+    auto plan = Plan(1, 0, 10, 3, group);
+    auto callback = plan.layers.front().front().callback;
+    plan.layers.front().front().callback = [&, callback, group](auto opened) {
+        queue->Submit({Task(2, 1, 20), Task(3, 2, 30)});
+        callback(opened);
+        group->FirstLayerReady();
+    };
+    std::vector<Operator::ReadReplacement> plans{std::move(plan)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(plans).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(6));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{9, 10, 11, 12, 20, 30}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, DirectGatedLayersKeepTheirOriginalQueuePosition)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto plan = Plan(1, 0, 10, 3, group);
+    auto callback = plan.layers.front().front().callback;
+    plan.layers.front().front().callback = [&, callback, group](auto opened) {
+        queue->Submit({Task(2, 1, 20)});
+        callback(opened);
+        group->FirstLayerReady();
+    };
+    std::list<Operator::OpenTask> tasks;
+    for (auto& layer : plan.layers) { tasks.splice(tasks.end(), layer); }
+    queue->Submit(std::move(tasks));
+    Start();
+    ASSERT_TRUE(results->Wait(4));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12, 20}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, ReleasingGatesInReverseOrderPreservesEarlierQueueWork)
+{
+    auto first = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto second = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(9, 9, 9), Task(1, 0, 100), Task(2, 1, 200), Task(3, 2, 30)});
+    std::vector<Operator::ReadReplacement> a{Plan(1, 0, 10, 3, first)};
+    std::vector<Operator::ReadReplacement> b{Plan(2, 1, 20, 3, second)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(a).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(b).Value(), 1);
+    second->FirstLayerReady();
+    first->FirstLayerReady();
+    Start();
+    ASSERT_TRUE(results->Wait(8));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{9, 10, 11, 12, 20, 21, 22, 30}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, CancelledHeldReadsDoNotReappearAtTheirOldPosition)
+{
+    auto group = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(1, 0, 100), Task(2, 1, 20)});
+    auto plan = Plan(1, 0, 10, 3, group);
+    for (auto& layer : plan.layers) {
+        auto callback = layer.front().callback;
+        layer.front().callback = [callback](auto opened) {
+            EXPECT_EQ(opened.error, ECANCELED);
+            callback(opened);
+        };
+    }
+    std::vector<Operator::ReadReplacement> plans{std::move(plan)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(plans).Value(), 1);
+    queue->CancelQueued(1);
+    group->FirstLayerReady();
+    queue->Submit({Task(3, 2, 30)});
+    Start();
+    ASSERT_TRUE(results->Wait(5));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12, 20, 30}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, RestoredPositionRespectsOtherGroupsLayerMergedWork)
+{
+    auto other = std::make_shared<UC::Detail::LayerReadGroup>();
+    auto gated = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(1, 0, 100), Task(9, 9, 9), Task(2, 1, 200), Task(3, 2, 300)});
+    std::vector<Operator::ReadReplacement> first{Plan(1, 0, 10, 2, other)};
+    std::vector<Operator::ReadReplacement> last{Plan(3, 2, 30, 2, other)};
+    std::vector<Operator::ReadReplacement> middle{Plan(2, 1, 20, 2, gated)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(first).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(last).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(middle).Value(), 1);
+    gated->FirstLayerReady();
+    Start();
+    ASSERT_TRUE(results->Wait(7));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 30, 11, 9, 20, 21, 31}));
+}

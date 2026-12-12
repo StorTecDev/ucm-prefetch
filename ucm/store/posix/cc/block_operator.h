@@ -24,6 +24,7 @@
 #ifndef UNIFIEDCACHE_POSIX_STORE_CC_BLOCK_OPERATOR_H
 #define UNIFIEDCACHE_POSIX_STORE_CC_BLOCK_OPERATOR_H
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -95,6 +96,7 @@ public:
         bool layerReplannable{false};
         std::shared_ptr<Detail::LayerReadGroup> layerReadGroup;
         size_t readLayer{0};
+        uint64_t queueOrder{0};
     };
     struct ReadReplacement {
         uint64_t tag{0};
@@ -145,6 +147,7 @@ public:
         {
             auto& q = openQueue_;
             std::lock_guard<std::mutex> lock{q.mutex};
+            for (auto& task : tasks) { task.queueOrder = ++nextQueueOrder_; }
             if (!tasks.empty() && tasks.front().layerReadGroup) {
                 PrepareLayerGate(tasks.front().layerReadGroup);
                 StageLayerReads(tasks, rejected);
@@ -232,6 +235,7 @@ public:
                     }
                     auto& plan = *match->second;
                     for (size_t layer = 0; layer < layerCount; ++layer) {
+                        for (auto& task : plan.layers[layer]) { task.queueOrder = it->queueOrder; }
                         layers[layer].splice(layers[layer].end(), plan.layers[layer]);
                     }
                     plan.replaced = true;
@@ -323,13 +327,25 @@ private:
         if (held == deferredLayers_.end()) { return rejected; }
         if (cancelled) { rejected.splice(rejected.end(), held->second.tasks); }
         else {
-            // Deferred work never occupies an open worker. Re-enter the normal
-            // queue only after all first-layer producers have actually finished.
+            // Waiting for the first layer must not forfeit already-admitted
+            // work's place behind older reads and ahead of later arrivals.
             auto& target = writeInflightLimit_ == 0 ? openQueue_.queue : readQueue_;
             held->second.tasks.sort([](const auto& left, const auto& right) {
                 return left.readLayer < right.readLayer;
             });
-            InsertLayerReads(target, held->second.tasks, target.end());
+            auto position = target.end();
+            if (!held->second.tasks.empty()) {
+                const auto oldest = std::min_element(
+                    held->second.tasks.begin(), held->second.tasks.end(),
+                    [](const auto& left, const auto& right) { return left.queueOrder < right.queueOrder; });
+                // Other groups may already be layer-merged, so queue order is
+                // not globally sorted by admission. Respect the last older node.
+                const auto older = std::find_if(target.rbegin(), target.rend(), [&](const auto& task) {
+                    return task.queueOrder <= oldest->queueOrder;
+                });
+                position = older.base();
+            }
+            InsertLayerReads(target, held->second.tasks, position);
         }
         deferredLayers_.erase(held);
         openQueue_.cv.notify_all();
@@ -482,6 +498,7 @@ private:
     std::list<OpenTask> readQueue_;
     std::shared_ptr<GateTarget> gateTarget_ = std::make_shared<GateTarget>(this);
     std::map<Detail::LayerReadGroup*, DeferredLayers> deferredLayers_;
+    uint64_t nextQueueOrder_{0};  // Protected by openQueue_.mutex.
     size_t writeInflightLimit_{0};
     size_t writesInFlight_{0};
     size_t readsSinceWrite_{0};

@@ -340,10 +340,15 @@ private:
                     [](const auto& left, const auto& right) { return left.queueOrder < right.queueOrder; });
                 // Other groups may already be layer-merged, so queue order is
                 // not globally sorted by admission. Respect the last older node.
-                const auto older = std::find_if(target.rbegin(), target.rend(), [&](const auto& task) {
-                    return task.queueOrder <= oldest->queueOrder;
+                const auto predecessor = std::find_if(target.rbegin(), target.rend(), [&](const auto& task) {
+                    // Another candidate's first layer may hold the same model
+                    // batch. Restoring future layers must not move that wait back.
+                    const bool pendingFirstLayer = task.readLayer == 0 && task.layerReadGroup &&
+                        task.layerReadGroup.get() != key &&
+                        task.layerReadGroup->GetState() == Detail::LayerReadGroup::State::WAITING;
+                    return task.queueOrder <= oldest->queueOrder || pendingFirstLayer;
                 });
-                position = older.base();
+                position = predecessor.base();
             }
             InsertLayerReads(target, held->second.tasks, position);
         }

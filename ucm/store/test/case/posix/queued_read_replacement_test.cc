@@ -533,3 +533,71 @@ TEST_P(UCQueuedReadReplacementTest, RestoredPositionRespectsOtherGroupsLayerMerg
     ASSERT_TRUE(results->Wait(7));
     EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 30, 11, 9, 20, 21, 31}));
 }
+
+
+TEST_P(UCQueuedReadReplacementTest, RestoredLayersStayBehindAnotherPendingFirstLayer)
+{
+    auto first = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto second = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(1, 0, 100), Task(2, 1, 200)});
+    auto a = Plan(1, 0, 10, 3, first);
+    auto b = Plan(2, 1, 20, 3, second);
+    auto callbackA = a.layers.front().front().callback;
+    a.layers.front().front().callback = [callbackA, first](auto opened) {
+        callbackA(opened);
+        first->FirstLayerReady();
+    };
+    auto callbackB = b.layers.front().front().callback;
+    b.layers.front().front().callback = [callbackB, second](auto opened) {
+        callbackB(opened);
+        second->FirstLayerReady();
+    };
+    std::vector<Operator::ReadReplacement> plansA{std::move(a)};
+    std::vector<Operator::ReadReplacement> plansB{std::move(b)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansA).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansB).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(6));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 20, 11, 12, 21, 22}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, PendingFirstLayerKeepsInterveningOrdinaryFifoOrder)
+{
+    auto first = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto second = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    queue->Submit({Task(1, 0, 100), Task(9, 9, 90), Task(2, 1, 200), Task(3, 2, 30)});
+    auto a = Plan(1, 0, 10, 3, first);
+    auto b = Plan(2, 1, 20, 1, second);
+    auto callback = a.layers.front().front().callback;
+    a.layers.front().front().callback = [callback, first](auto opened) {
+        callback(opened);
+        first->FirstLayerReady();
+    };
+    std::vector<Operator::ReadReplacement> plansA{std::move(a)};
+    std::vector<Operator::ReadReplacement> plansB{std::move(b)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansA).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansB).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(6));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 90, 20, 11, 12, 30}));
+}
+
+TEST_P(UCQueuedReadReplacementTest, OpenOtherGateDoesNotCreateAPendingFirstLayerBarrier)
+{
+    auto first = std::make_shared<UC::Detail::LayerReadGroup>(1);
+    auto second = std::make_shared<UC::Detail::LayerReadGroup>();
+    queue->Submit({Task(1, 0, 100), Task(2, 1, 200)});
+    auto a = Plan(1, 0, 10, 3, first);
+    auto callback = a.layers.front().front().callback;
+    a.layers.front().front().callback = [callback, first](auto opened) {
+        callback(opened);
+        first->FirstLayerReady();
+    };
+    std::vector<Operator::ReadReplacement> plansA{std::move(a)};
+    std::vector<Operator::ReadReplacement> plansB{Plan(2, 1, 20, 1, second)};
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansA).Value(), 1);
+    ASSERT_EQ(queue->ReplaceQueuedReads(plansB).Value(), 1);
+    Start();
+    ASSERT_TRUE(results->Wait(4));
+    EXPECT_EQ(results->Snapshot(), (std::vector<int>{10, 11, 12, 20}));
+}

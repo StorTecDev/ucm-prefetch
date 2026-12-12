@@ -282,3 +282,14 @@ inherit their original queue order; already-dequeued I/O remains untouched.
 release, existing layer-merged work, and cancellation without duplicate callbacks
 in both read/write queue modes. These ordering checks do not establish end-to-end
 performance gains or change the first-layer readiness proof.
+
+
+### Pending candidate first layers during gate release
+
+The restored follow-up reads retain admission order without overtaking another
+candidate's queued first layer while its gate is still waiting. A shared model
+batch can depend on both candidates, so advancing one candidate's later layers
+must not postpone the other's first-layer gate. Queue tests cover both queue
+modes, ordinary FIFO nodes between candidates, and an already-open gate that
+must not create a false first-layer barrier. This is an ordering regression,
+not proof of an end-to-end performance gain.

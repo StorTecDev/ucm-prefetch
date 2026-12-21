@@ -44,6 +44,7 @@ UCM_CHUNK_ID_VERSION = 9
 UCM_CONNECTOR_V2_NAME = "UCMConnectorV2"
 _CONNECTOR_LAUNCH_KEYS = (
     "chunk_size",
+    "enable_early_prefetch",
     "use_layerwise",
     "load_tokens_threshold",
     "store_module",
@@ -137,6 +138,8 @@ def _parse_launch_config(raw_config: dict[str, Any]) -> dict[str, Any]:
     for key in _CONNECTOR_LAUNCH_KEYS:
         if key not in launch_config and key in connector_config:
             launch_config[key] = connector_config[key]
+    if not isinstance(launch_config.get("enable_early_prefetch", False), bool):
+        raise TypeError("enable_early_prefetch must be a boolean")
     launch_config["store_config"] = {
         key: value for key, value in connector_config.items() if value is not None
     }

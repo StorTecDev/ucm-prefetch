@@ -276,6 +276,21 @@ class UCMConnectorScheduler:
         request_state = self._request_states[request_id]
         if request_state.prefetch_job_id is not None:
             return None, False
+        self._refresh_attempt(request_state)
+        external_hit_tokens, prefetch_keys = self._match(
+            request_state, num_computed_tokens
+        )
+        if prefetch_keys and self._prepare_prefetch(
+            request_id, prefetch_keys, external_hit_tokens
+        ):
+            return None, False
+        return (
+            external_hit_tokens,
+            external_hit_tokens > 0 and not self.context.use_layerwise,
+        )
+
+    def _refresh_attempt(self, request_state: RequestState) -> None:
+        request = request_state.request
         # Rebuild the local snapshot on resume. Open windows outlive
         # preemption and complete through worker receipts.
         if request_state.num_preemptions != request.num_preemptions:
@@ -289,53 +304,65 @@ class UCMConnectorScheduler:
             if request.num_preemptions > 0:
                 logger.info(
                     "UCM request %s resumed after preemption #%d (tokens=%d)",
-                    request_id,
+                    request.request_id,
                     request.num_preemptions,
                     request_state.num_tokens,
                 )
+
+    def _match(
+        self, request_state: RequestState, num_computed_tokens: int
+    ) -> tuple[int, tuple[bytes, ...]]:
         request_state.hbm_hit_tokens = num_computed_tokens
-        if request.skip_reading_external_kv or request_state.prefetch_failed:
-            return 0, False
+        if (
+            request_state.request.skip_reading_external_kv
+            or request_state.prefetch_failed
+        ):
+            return 0, ()
         hit_tokens, prefetch_keys = self._lookup_hit_tokens(
             request_state.chunk_hashes,
             request_state.num_tokens,
             num_computed_tokens,
         )
-        external_hit_tokens = (
-            hit_tokens if hit_tokens > self.load_threshold_tokens else 0
-        )
-        if external_hit_tokens > 0 and prefetch_keys:
-            try:
-                accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
-            except Exception as exc:
-                log_store_failure(
-                    logger,
-                    exc,
-                    "UCM PreparePrefetch failed for request %s; using demand load",
-                    request_id,
-                    client=self._store_scheduler,
-                    level=logging.WARNING,
-                )
-            else:
-                if accepted_keys:
-                    job_id = self._allocate_job_id()
-                    self._track_prepared_job(
-                        job_id, JobOperation.PREFETCH, request_id, accepted_keys
-                    )
-                    request_state.prefetch_job_id = job_id
-                    logger.info(
-                        "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
-                        "external_hit_tokens=%d",
-                        request_id,
-                        job_id,
-                        len(accepted_keys),
-                        external_hit_tokens,
-                    )
-                    return None, False
         return (
-            external_hit_tokens,
-            external_hit_tokens > 0 and not self.context.use_layerwise,
+            (hit_tokens, prefetch_keys)
+            if hit_tokens > self.load_threshold_tokens
+            else (0, ())
         )
+
+    def _prepare_prefetch(
+        self,
+        request_id: str,
+        prefetch_keys: tuple[bytes, ...],
+        external_hit_tokens: int,
+    ) -> bool:
+        try:
+            accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PreparePrefetch failed for request %s; using demand load",
+                request_id,
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
+            return False
+        if not accepted_keys:
+            return False
+        job_id = self._allocate_job_id()
+        self._track_prepared_job(
+            job_id, JobOperation.PREFETCH, request_id, accepted_keys
+        )
+        self._request_states[request_id].prefetch_job_id = job_id
+        logger.info(
+            "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
+            "external_hit_tokens=%d",
+            request_id,
+            job_id,
+            len(accepted_keys),
+            external_hit_tokens,
+        )
+        return True
 
     def update_state_after_alloc(
         self,

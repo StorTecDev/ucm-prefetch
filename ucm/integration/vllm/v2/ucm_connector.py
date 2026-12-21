@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
+from .early_prefetch import EarlyConnectorScheduler
 from .protocol import UCMConnectorMetadata, UCMWorkerMetadata
 from .runtime import UCMRuntimeContext
 
@@ -55,8 +56,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             recompute_tokens = 2 + (
                 speculative.num_speculative_tokens if speculative is not None else 0
             )
+        scheduler_cls = (
+            EarlyConnectorScheduler
+            if self.context.launch_config.get("enable_early_prefetch") is True
+            else UCMConnectorScheduler
+        )
         self.connector_scheduler = (
-            UCMConnectorScheduler(self.context, recompute_tokens=recompute_tokens)
+            scheduler_cls(self.context, recompute_tokens=recompute_tokens)
             if role == KVConnectorRole.SCHEDULER
             else None
         )

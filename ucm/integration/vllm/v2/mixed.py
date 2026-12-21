@@ -88,6 +88,8 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
             or state.num_preemptions != request.num_preemptions
             or state.num_tokens != request.num_tokens
             or state.prefetch_job_id is None
+            or getattr(request, "resumable", False)
+            or getattr(request, "prefix_cache_hit_limit", None) is not None
             or request.skip_reading_external_kv
             or request.has_encoder_inputs
             or request.num_computed_tokens

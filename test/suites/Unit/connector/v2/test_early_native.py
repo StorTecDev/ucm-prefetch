@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import time
 import uuid
 from dataclasses import replace
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ pytestmark = [
 ]
 
 
-def _make_scheduler(path):
+def _make_scheduler(path, *, mixed=True):
     import torch
     from transformers import LlamaConfig
     from vllm.config import (
@@ -86,7 +87,7 @@ def _make_scheduler(path):
         max_model_len=512,
         enable_chunked_prefill=True,
         async_scheduling=False,
-        scheduler_cls=MixedBatchScheduler,
+        scheduler_cls=MixedBatchScheduler if mixed else None,
         watermark=0.0,
     )
     cache = CacheConfig(block_size=16, enable_prefix_caching=True)
@@ -117,7 +118,7 @@ def _make_scheduler(path):
         kv_cache_tensors=[tensor],
         kv_cache_groups=[KVCacheGroupSpec(layers, spec)],
     )
-    return MixedBatchScheduler(
+    return scheduling.get_scheduler_cls()(
         vllm_config=config,
         kv_cache_config=layout,
         block_size=16,
@@ -183,6 +184,26 @@ def _verify_layers(worker, plan, keys, size, source):
     assert checked == source.size
 
 
+def _complete_step(worker, engine, group, meta):
+    worker.begin_step(meta)
+    worker.start_load_kv(meta, None)
+    for name in group.layer_names:
+        worker.wait_for_layer_load(name)
+    worker.wait_for_save(meta)
+    deadline = time.monotonic() + 10
+    while engine._pending_jobs:
+        worker.poll_finished()
+        reports = worker.build_connector_worker_meta()
+        if reports is not None:
+            assert all(result.success for result in reports.job_results)
+            engine.update_connector_output(
+                SimpleNamespace(kv_connector_worker_meta=reports)
+            )
+        else:
+            assert time.monotonic() < deadline, "Missing native completion"
+            time.sleep(0.001)
+
+
 @pytest.mark.parametrize(
     ("normal", "candidate", "admitted"),
     [
@@ -190,6 +211,7 @@ def _verify_layers(worker, plan, keys, size, source):
         (64, 80, False),
         (32, 144, False),
         (128, 80, False),
+        (0, 80, False),
     ],
 )
 def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted):
@@ -205,7 +227,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted):
     from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
-    scheduler = _make_scheduler(tmp_path)
+    scheduler = _make_scheduler(tmp_path, mixed=bool(normal))
     layout = scheduler.kv_cache_config
     group = layout.kv_cache_groups[0]
     ctx = scheduler.connector.context
@@ -240,9 +262,10 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted):
         engine.set_xfer_handshake_metadata({0: handshake})
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
         scheduler.add_request(pending)
-        scheduler.add_request(request("normal", normal, 5))
+        if normal:
+            scheduler.add_request(request("normal", normal, 5))
         output = scheduler.schedule()
-        expected = {"normal": normal}
+        expected = {"normal": normal} if normal else {}
         if admitted:
             expected["candidate"] = candidate - 32
         assert output.num_scheduled_tokens == expected
@@ -250,23 +273,17 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted):
         meta = output.kv_connector_metadata
         entry = meta.requests["candidate"]
         assert entry.prefetch_job and entry.mixed is admitted
-        worker.begin_step(meta)
-        worker.start_load_kv(meta, None)
-        for name in group.layer_names:
-            worker.wait_for_layer_load(name)
-        worker.wait_for_save(meta)
-        worker._store_worker.close()
-        worker.poll_finished()
-        reports = worker.build_connector_worker_meta()
-        assert reports.job_results and all(
-            result.success for result in reports.job_results
-        )
-        engine.update_connector_output(
-            SimpleNamespace(kv_connector_worker_meta=reports)
-        )
-        assert not engine._pending_jobs
+        _complete_step(worker, engine, group, meta)
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
-        if admitted:
+        if not normal:
+            # Early-only must advance even when the first step has no model work.
+            second = scheduler.schedule()
+            assert second.num_scheduled_tokens == {"candidate": candidate - 32}
+            meta = second.kv_connector_metadata
+            entry = meta.requests["candidate"]
+            assert not entry.mixed and entry.prefetch_job is None
+            _complete_step(worker, engine, group, meta)
+        if admitted or not normal:
             _verify_layers(worker, entry.load_plans[0], keys, size, source)
     finally:
         worker.shutdown()

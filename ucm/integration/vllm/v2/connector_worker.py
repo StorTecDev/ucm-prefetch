@@ -25,6 +25,7 @@ from .protocol import (
 from .runtime import ParallelRank, UCMStorageHandshake
 from .store_client import (
     PreparedJob,
+    StoreIOError,
     StoreWorkerClient,
     TransferBatch,
     TransferTask,
@@ -312,6 +313,10 @@ class UCMConnectorWorker:
             load_plan, is_dump=False, layer_id=layer_id
         )
         if not transfer_batches:
+            if getattr(request_metadata, "mixed", False):
+                # Mixed admission excludes PP stages without local layers.
+                # No transfer here cannot certify a consumable layer.
+                raise StoreIOError("Mixed layer has no local transfer ranges")
             return
         load_job = load_plan.prepared_job
         if load_job is None:
@@ -352,6 +357,13 @@ class UCMConnectorWorker:
         mixed = []
         with self._shared_transfer_event():
             for request_metadata in connector_metadata.requests.values():
+                is_mixed = getattr(request_metadata, "mixed", False)
+                if is_mixed and (
+                    not self.use_layerwise or not request_metadata.load_plans
+                ):
+                    raise RuntimeError(
+                        "Mixed metadata requires a layerwise demand plan"
+                    )
                 if request_metadata.prefetch_job is not None:
                     self._execute_prefetch(request_metadata.prefetch_job)
                 if not request_metadata.load_plans:
@@ -384,7 +396,7 @@ class UCMConnectorWorker:
                     continue
                 if request_metadata.request_id in failed_loads:
                     continue
-                if getattr(request_metadata, "mixed", False):
+                if is_mixed:
                     mixed.append(request_metadata)
                 else:
                     self._submit_layers(request_metadata, self.layout.layer_ids)

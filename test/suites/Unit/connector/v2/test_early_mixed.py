@@ -75,6 +75,18 @@ def output(**tokens):
     )
 
 
+def test_mixed_without_local_transfer_cannot_be_consumed():
+    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.protocol import RequestMetadata
+    from ucm.integration.vllm.v2.store_client import StoreIOError
+
+    worker = object.__new__(UCMConnectorWorker)
+    worker._build_transfer_batches = Mock(return_value=())
+    with pytest.raises(StoreIOError, match="no local transfer"):
+        worker._submit_load(RequestMetadata("candidate", mixed=True), Mock(), 0)
+    worker._submit_load(RequestMetadata("ordinary"), Mock(), 0)
+
+
 def test_planner_error_releases_only_tentative_window():
     engine = make_engine()
     req = candidate(engine)

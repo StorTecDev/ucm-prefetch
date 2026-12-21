@@ -349,6 +349,7 @@ class UCMConnectorWorker:
         for job in connector_metadata.offload_jobs:
             self._execute_offload(job)
         failed_loads = self._step_failed_loads()
+        mixed = []
         with self._shared_transfer_event():
             for request_metadata in connector_metadata.requests.values():
                 if request_metadata.prefetch_job is not None:
@@ -383,28 +384,45 @@ class UCMConnectorWorker:
                     continue
                 if request_metadata.request_id in failed_loads:
                     continue
-                for load_plan, layer_id in product(
-                    request_metadata.load_plans, self.layout.layer_ids
-                ):
-                    try:
-                        self._submit_load(request_metadata, load_plan, layer_id)
-                    except Exception as exc:
-                        job_id = (
-                            load_plan.prepared_job.job_id
-                            if load_plan.prepared_job is not None
-                            else None
-                        )
-                        log_store_failure(
-                            logger,
-                            exc,
-                            "UCM layerwise load submission failed for request %s, job %s, layer %d",
-                            request_metadata.request_id,
-                            job_id,
-                            layer_id,
-                            client=self._store_worker,
-                        )
-                        self._mark_load_failed(request_metadata)
-                        break
+                if getattr(request_metadata, "mixed", False):
+                    mixed.append(request_metadata)
+                else:
+                    self._submit_layers(request_metadata, self.layout.layer_ids)
+            if mixed:
+                self._start_mixed_loads(mixed)
+
+    def _submit_layers(self, request_metadata: RequestMetadata, layer_ids) -> None:
+        for load_plan, layer_id in product(request_metadata.load_plans, layer_ids):
+            try:
+                self._submit_load(request_metadata, load_plan, layer_id)
+            except Exception as exc:
+                job = load_plan.prepared_job
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM layerwise load submission failed for request %s, job %s, layer %d",
+                    request_metadata.request_id,
+                    job.job_id if job else None,
+                    layer_id,
+                    client=self._store_worker,
+                )
+                self._mark_load_failed(request_metadata)
+                break
+
+    def _start_mixed_loads(self, requests: list[RequestMetadata]) -> None:
+        layers = tuple(self.layout.layer_ids)
+        if not layers:
+            raise RuntimeError("Mixed loads have no registered attention layers")
+        # Dispatch every candidate before a single wait. V2 joins an existing
+        # fill for a key, so no cancellation or second lower read is needed.
+        for request in requests:
+            self._submit_layers(request, layers[:1])
+        self._wait_layer_load(layers[0])
+        failed = self._step_failed_loads()
+        for layer in layers[1:]:
+            for request in requests:
+                if request.request_id not in failed:
+                    self._submit_layers(request, (layer,))
 
     def _wait_layer_load(self, layer_id: int) -> None:
         for request_metadata, task in self._layer_load_tasks.pop(layer_id, ()):

@@ -114,7 +114,16 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self, scheduler_output: SchedulerOutput
     ) -> UCMConnectorMetadata:
         self.prepare_waiting()
-        return super().build_connector_meta(scheduler_output)
+        order = tuple(
+            job.request_id for job in self._undispatched_prefetch_jobs.values()
+        )
+        metadata = super().build_connector_meta(scheduler_output)
+        # vLLM's scheduled IDs are a set. A mixed request already present in
+        # metadata must not accidentally acquire that set's dispatch order.
+        if order:
+            jobs = {key: metadata.requests.pop(key) for key in order}
+            metadata.requests.update(jobs)
+        return metadata
 
     def request_finished(self, request_id: str) -> None:
         self._arrivals.pop(str(request_id), None)

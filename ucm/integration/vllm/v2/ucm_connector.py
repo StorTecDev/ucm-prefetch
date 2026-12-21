@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
 from .early_prefetch import EarlyConnectorScheduler
+from .mixed import MixedConnectorScheduler
 from .protocol import UCMConnectorMetadata, UCMWorkerMetadata
 from .runtime import UCMRuntimeContext
 
@@ -61,6 +62,24 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             if self.context.launch_config.get("enable_early_prefetch") is True
             else UCMConnectorScheduler
         )
+        if scheduler_cls is EarlyConnectorScheduler:
+            engine_scheduler = vllm_config.scheduler_config.scheduler_cls
+            if not isinstance(engine_scheduler, str) and engine_scheduler is not None:
+                engine_scheduler = (
+                    f"{engine_scheduler.__module__}.{engine_scheduler.__qualname__}"
+                )
+            if (
+                engine_scheduler
+                == "ucm.integration.vllm.v2.mixed_scheduler.MixedBatchScheduler"
+            ):
+                if (
+                    not self.context.use_layerwise
+                    or vllm_config.kv_transfer_config.kv_load_failure_policy != "fail"
+                ):
+                    raise ValueError(
+                        "Mixed scheduling requires layerwise loads and fail policy"
+                    )
+                scheduler_cls = MixedConnectorScheduler
         self.connector_scheduler = (
             scheduler_cls(self.context, recompute_tokens=recompute_tokens)
             if role == KVConnectorRole.SCHEDULER

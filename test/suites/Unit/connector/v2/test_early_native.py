@@ -1,0 +1,328 @@
+"""Opt-in integration of the real scheduler, Cache|Posix and CPU DMA runtime."""
+
+import ctypes
+import os
+import time
+import uuid
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytestmark = [
+    pytest.mark.stage(0),
+    pytest.mark.feature("connector_v2"),
+    pytest.mark.skipif(
+        os.environ.get("UCM_V2_SIMU_TEST") != "1",
+        reason="Requires the V2 simu build and a CPU-only vLLM environment",
+    ),
+]
+
+
+def _make_scheduler(path, *, mixed=True, prefetch=None, layerwise=True, early=True):
+    import torch
+    from transformers import LlamaConfig
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        KVTransferConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.platforms import current_platform
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        KVCacheTensor,
+        compute_layout_strides,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from ucm.integration.vllm.v2.mixed_scheduler import MixedBatchScheduler
+
+    assert current_platform.device_type == "cpu"
+    LlamaConfig(
+        num_hidden_layers=2,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        hidden_size=64,
+        intermediate_size=128,
+        architectures=["LlamaForCausalLM"],
+    ).save_pretrained(path)
+    model = ModelConfig(
+        model=str(path),
+        dtype="float16",
+        max_model_len=512,
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+    )
+    store = {
+        "store_pipeline": "Cache|Posix",
+        "cache_buffer_capacity_gb": 1,
+        "cache_stream_number": 2,
+        "storage_backends": [str(path)],
+        "posix_io_engine": "psync",
+        "posix_capacity_gb": 1,
+    }
+    kv = KVTransferConfig(
+        kv_connector="UCMConnector",
+        kv_connector_module_path="ucm.integration.vllm.v2.early_adapter",
+        kv_role="kv_both",
+        kv_load_failure_policy="fail",
+        kv_connector_extra_config={
+            "enable_early_prefetch": early,
+            **({"use_prefetch": prefetch} if prefetch is not None else {}),
+            "use_layerwise": layerwise,
+            "ucm_connectors": [
+                {"ucm_connector_name": "UCMConnectorV2", "ucm_connector_config": store}
+            ],
+        },
+    )
+    scheduling = SchedulerConfig(
+        is_encoder_decoder=False,
+        max_num_seqs=12,
+        max_num_batched_tokens=128,
+        max_model_len=512,
+        enable_chunked_prefill=True,
+        async_scheduling=False,
+        scheduler_cls=MixedBatchScheduler if mixed else None,
+        watermark=0.0,
+    )
+    cache = CacheConfig(block_size=16, enable_prefix_caching=True)
+    config = VllmConfig(
+        model_config=model,
+        scheduler_config=scheduling,
+        cache_config=cache,
+        kv_transfer_config=kv,
+        device_config=DeviceConfig(device="cpu"),
+    )
+    cache.num_gpu_blocks = 256
+    layers = ["model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"]
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    stride, blocks, *_ = compute_layout_strides(
+        spec, cache.num_gpu_blocks, 2, KVCacheLayout.LBHNC
+    )
+    tensor = KVCacheTensor(
+        size=cache.num_gpu_blocks * 2 * spec.page_size_bytes,
+        layers=layers,
+        layer_stride=stride,
+        block_stride=blocks,
+    )
+    layout = KVCacheConfig(
+        kv_cache_layout="LBHNC",
+        num_blocks=cache.num_gpu_blocks,
+        kv_cache_tensors=[tensor],
+        kv_cache_groups=[KVCacheGroupSpec(layers, spec)],
+    )
+    return scheduling.get_scheduler_cls()(
+        vllm_config=config,
+        kv_cache_config=layout,
+        block_size=16,
+        structured_output_manager=None,
+    )
+
+
+def _seed_lower_tier(ctx, keys, size):
+    from ucm.integration.vllm.v2.store_client import (
+        PreparedJob,
+        StoreSchedulerClient,
+        StoreWorkerClient,
+        TransferBatch,
+    )
+
+    # An independent cache domain proves that the tested scheduler cannot
+    # satisfy the prefix from the producer's resident slots.
+    runtime = ctx.store_runtime(size)
+    runtime["unique_id"] = uuid.uuid4().hex
+    worker = StoreWorkerClient(ctx.launch_config, dict(runtime, llm_role="worker"))
+    store = StoreSchedulerClient(ctx.launch_config, runtime)
+    data = np.random.default_rng(100).integers(
+        0, 256, size=len(keys) * size, dtype=np.uint8
+    )
+    pointers = (
+        data.ctypes.data + np.arange(len(keys), dtype=np.uint64) * size
+    ).reshape(-1, 1)
+    batch = TransferBatch(
+        keys, pointers, np.full_like(pointers, size), np.zeros_like(pointers)
+    )
+    try:
+        assert store.prepare_dump(keys) == bytes([1]) * len(keys)
+        worker.wait(worker.dump(PreparedJob(1, keys), (batch,)))
+        store.finish_dump(keys, True)
+        offload = store.prepare_offload()
+        assert set(offload) == set(keys)
+        worker.wait(worker.offload(PreparedJob(3, offload)))
+        store.finish_offload(offload, True)
+    finally:
+        worker.close()
+    return data
+
+
+def _verify_layers(worker, plan, keys, size, source):
+    checked = 0
+    for layer in worker.layout.layer_ids:
+        batches = worker._build_transfer_batches(plan, is_dump=False, layer_id=layer)
+        assert batches
+        for batch in batches:
+            for row, key in enumerate(batch.ucm_keys):
+                for pointer, length, offset in zip(
+                    batch.device_ptrs[row],
+                    batch.byte_sizes[row],
+                    batch.store_offsets[row],
+                    strict=True,
+                ):
+                    start = keys.index(key) * size + int(offset)
+                    assert (
+                        ctypes.string_at(int(pointer), int(length))
+                        == source[start : start + int(length)].tobytes()
+                    )
+                    checked += int(length)
+    assert checked == source.size
+
+
+def _complete_step(worker, engine, group, meta):
+    worker.begin_step(meta)
+    worker.start_load_kv(meta, None)
+    for name in group.layer_names:
+        worker.wait_for_layer_load(name)
+    worker.wait_for_save(meta)
+    deadline = time.monotonic() + 10
+    while engine._pending_jobs:
+        worker.poll_finished()
+        reports = worker.build_connector_worker_meta()
+        if reports is not None:
+            assert all(result.success for result in reports.job_results)
+            engine.update_connector_output(
+                SimpleNamespace(kv_connector_worker_meta=reports)
+            )
+        else:
+            assert time.monotonic() < deadline, "Missing native completion"
+            time.sleep(0.001)
+
+
+@pytest.mark.parametrize(
+    ("normal", "candidate", "admitted", "mode"),
+    [
+        (32, 80, True, "mixed"),
+        (64, 80, False, "mixed"),
+        (32, 144, False, "mixed"),
+        (128, 80, False, "mixed"),
+        (0, 80, False, "early"),
+        (0, 80, False, "bulk"),
+        (0, 80, True, "demand"),
+        (0, 80, True, "bulk_demand"),
+        (0, 80, False, "standard"),
+    ],
+)
+def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mode):
+    import torch
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.request import Request
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
+    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.early_adapter import _select_components
+    from ucm.integration.vllm.v2.early_worker import (
+        EarlyConnectorWorker,
+        MixedConnectorWorker,
+    )
+    from ucm.integration.vllm.v2.mixed import MixedRequestMetadata
+    from ucm.integration.vllm.v2.mixed_scheduler import MixedBatchScheduler
+    from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
+
+    mixed = mode == "mixed"
+    prefetch = mode not in ("demand", "bulk_demand")
+    scheduler = _make_scheduler(
+        tmp_path,
+        mixed=mixed,
+        prefetch=None if mode == "early" else prefetch,
+        layerwise=not mode.startswith("bulk"),
+        early=mode != "standard",
+    )
+    layout = scheduler.kv_cache_config
+    group = layout.kv_cache_groups[0]
+    ctx = scheduler.connector.context
+    engine = scheduler.connector.connector_scheduler
+    init_none_hash(sha256)
+
+    def request(key, length, token):
+        params = SamplingParams(max_tokens=1)
+        params.update_from_generation_config({}, 2)
+        return Request(
+            request_id=key,
+            prompt_token_ids=[token] * length,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+
+    pending = request("candidate", candidate, 9)
+    keys = make_ucm_chunk_ids(engine._chunk_hasher(pending)[:2], group_id=0)
+    size = 2 * group.kv_cache_spec.page_size_bytes
+    source = _seed_lower_tier(ctx, keys, size)
+    tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
+    scheduler_cls, worker_cls = _select_components(
+        ctx, MixedBatchScheduler if mixed else None, "fail"
+    )
+    assert type(engine) is scheduler_cls
+    assert scheduler.connector.may_load_async(pending) is False
+    assert ctx.use_prefetch is prefetch
+    if not prefetch or mode == "standard":
+        assert scheduler_cls is UCMConnectorScheduler
+    if mixed:
+        assert worker_cls is MixedConnectorWorker
+    elif mode == "early":
+        assert worker_cls is EarlyConnectorWorker
+    else:
+        assert worker_cls is UCMConnectorWorker
+    worker = worker_cls(
+        replace(ctx, rank=ParallelRank(), role=KVConnectorRole.WORKER, worker_rank=0),
+        layout,
+        num_hidden_layers=2,
+    )
+    try:
+        worker.register_kv_caches(tensors)
+        handshake = worker.get_handshake_metadata()
+        assert handshake.cache_block_size == size
+        engine.set_xfer_handshake_metadata({0: handshake})
+        assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
+        scheduler.add_request(pending)
+        if normal:
+            scheduler.add_request(request("normal", normal, 5))
+        output = scheduler.schedule()
+        expected = {"normal": normal} if normal else {}
+        if admitted:
+            expected["candidate"] = candidate - 32
+        assert output.num_scheduled_tokens == expected
+        assert list(scheduler.waiting) == ([] if admitted else [pending])
+        meta = output.kv_connector_metadata
+        entry = meta.requests["candidate"]
+        assert (entry.prefetch_job is not None) is prefetch
+        assert isinstance(entry, MixedRequestMetadata) is (mixed and admitted)
+        assert bool(entry.load_plans) is admitted
+        _complete_step(worker, engine, group, meta)
+        assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
+        if not normal and prefetch:
+            # An async prefetch may be the only work in the first step.
+            second = scheduler.schedule()
+            assert second.num_scheduled_tokens == {"candidate": candidate - 32}
+            meta = second.kv_connector_metadata
+            entry = meta.requests["candidate"]
+            assert not isinstance(entry, MixedRequestMetadata)
+            assert entry.prefetch_job is None
+            _complete_step(worker, engine, group, meta)
+        if admitted or not normal:
+            _verify_layers(worker, entry.load_plans[0], keys, size, source)
+    finally:
+        worker.shutdown()
+        scheduler.connector.shutdown()

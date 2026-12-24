@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -80,7 +80,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._prefetch_ends: dict[str, int] = {}
         self._cache_windows = False
         self._resident_limit = 0
-        self._resident_count = 0
+        self._resident_holders: Counter[bytes] = Counter()
         self._observer: PrefixObserver | None = None
         self._ranked_offers = 0
         self._partial_offers = 0
@@ -120,19 +120,32 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         reserve = min(exclusive, slots // 2)
         self._resident_limit = max(0, min(budget, slots - budget - reserve))
 
+    @property
+    def _resident_count(self) -> int:
+        return len(self._resident_holders)
+
+    def _fits_resident(self, keys: tuple[bytes, ...]) -> bool:
+        # Multiple readers pin one physical slot. Store references still
+        # belong to individual requests and must be handed off independently.
+        room = self._resident_limit - self._resident_count
+        if len(keys) <= room:
+            return True
+        return len({k for k in keys if k not in self._resident_holders}) <= room
+
+    def _forget_resident(self, keys: tuple[bytes, ...]) -> None:
+        for block in keys:
+            if self._resident_holders[block] == 1:
+                del self._resident_holders[block]
+            else:
+                self._resident_holders[block] -= 1
+
     def _hold_resident(self, key: str, tokens: int) -> None:
         state = self._request_states[key]
         chunk = self.spec.chunk_size
         start = state.hbm_hit_tokens // chunk
         end = (state.hbm_hit_tokens + tokens) // chunk
         width = len(self.shards_by_policy[RestorePolicy.FA])
-        room = self._resident_limit - self._resident_count
-        required = (end - start) * width
-        if required > room + len(self._resident_windows.get(key, ())):
-            # A temporarily full pin budget can recover on a later release.
-            # A prefix larger than the entire budget must use demand instead.
-            if required <= self._resident_limit:
-                self._defer(key, self._resident_since[key])
+        if (end - start) * width > self._resident_limit:
             return
         # The same scheduler owns lookup and eviction. No intervening Store
         # allocation may invalidate the resident-only observation before pinning.
@@ -142,6 +155,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self.shards_by_group,
         )
         keys = tuple(k for shard in shards for k in shard.ucm_keys)
+        if not self._fits_resident(keys):
+            self._defer(key, self._resident_since[key])
+            return
         self._pin_ready(key, keys)
         current = self._resident_windows.get(key, ())
         if current != keys and len(current) == len(keys) and set(current) == set(keys):
@@ -152,7 +168,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         current = self._resident_windows.get(key, ())
         pinned = set(current)
         fresh = tuple(k for k in dict.fromkeys(keys) if k not in pinned)
-        if not fresh or len(fresh) > self._resident_limit - self._resident_count:
+        if not fresh:
             return
         try:
             self._store_scheduler.prepare_load(fresh)
@@ -167,7 +183,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             return
         self._resident_windows[key] = current + fresh
-        self._resident_count += len(fresh)
+        self._resident_holders.update(fresh)
 
     def _pin_confirmed(
         self, key: str, entered: float, keys: tuple[bytes, ...]
@@ -175,7 +191,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # A joined mixed load may keep a successful prefetch unpublished.
         # Taking another PrepareLoad on a pending reservation would prevent its
         # last holder from publishing it. Only acquire published L1 slots.
-        if not keys or self._resident_count >= self._resident_limit:
+        if not keys or not self._fits_resident(keys):
             return
         try:
             end, lower = self._store_scheduler.lookup_on_prefix(keys)
@@ -191,7 +207,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 self._resident_since[key] = entered
 
     def _protect_mixed_hits(self, offer: _Offer) -> None:
-        if not self._cache_windows or self._resident_count >= self._resident_limit:
+        if not self._cache_windows or not self._resident_limit:
             return
         if offer.lower_keys is None:
             # Cache without the observer exposes one tier bit per lookup.
@@ -214,7 +230,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         keys = self._resident_windows.pop(key, ())
         if keys:
             self._finish_unused_load(keys)
-            self._resident_count -= len(keys)
+            self._forget_resident(keys)
 
     def _prepare_load_plan(
         self, request_id: str, plan: UCMDispatchPlan
@@ -228,7 +244,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             del self._resident_windows[request_id]
             self._resident_since.pop(request_id, None)
-            self._resident_count -= len(keys)
+            self._forget_resident(keys)
             return replace(plan, prepared_job=job)
         try:
             # HBM can cover more of the prefix at allocation. Open the smaller
@@ -337,7 +353,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # V2 closes windows only after all expected ranks report. A callback
         # alone (including a duplicate receipt) does not imply available space.
         completed = []
-        if self._cache_windows and self._resident_count < self._resident_limit:
+        if self._cache_windows and self._resident_limit:
             for job in self._pending_jobs.values():
                 if (
                     job.operation is JobOperation.PREFETCH

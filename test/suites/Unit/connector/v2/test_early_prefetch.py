@@ -769,3 +769,71 @@ def test_prefix_too_large_for_pin_budget_stays_on_demand():
     assert not engine._capacity_waiters
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
     engine._store_scheduler.prepare_load.assert_not_called()
+
+
+def test_shared_resident_prefix_charged_once_even_at_limit():
+    engine, first = _resident_request(capacity=2)
+    store = engine._store_scheduler
+    keys = engine._resident_windows[first.request_id]
+    hashes = engine._request_states[first.request_id].chunk_hashes
+    engine._chunk_hasher = lambda req: hashes
+    second = request("other")
+    engine.on_new_request(second)
+    engine.prepare_waiting()
+    assert engine._resident_windows["other"] == keys
+    assert engine._resident_count == 2
+    assert not engine._capacity_waiters
+    assert [c.args[0] for c in store.prepare_load.call_args_list] == [keys, keys]
+
+    engine.request_finished(first.request_id)
+    assert engine._resident_count == 2
+    store.finish_load.assert_called_once_with(keys, False)
+    job = engine._prepare_load_plan("other", _load_plan(keys)).prepared_job
+    assert not engine._resident_count
+    engine.request_finished("other")
+    assert store.finish_load.call_count == 1
+    complete(engine, job)
+    assert store.finish_load.call_count == 2
+    assert store.finish_load.call_args.args == (keys, True)
+
+
+def test_overlapping_windows_charge_only_new_keys_on_retry():
+    engine, first = _resident_request(capacity=3)
+    shared = engine._request_states[first.request_id].chunk_hashes[0]
+    engine._chunk_hasher = lambda req: (shared, req.request_id.encode())
+    for key in ("second", "third"):
+        engine.on_new_request(request(key))
+    engine.prepare_waiting()
+    assert engine._resident_count == 3
+    second = engine._resident_windows["second"]
+    assert len(second) == 2
+    assert second[0] == engine._resident_windows[first.request_id][0]
+    assert list(engine._capacity_waiters) == ["third"]
+    engine.request_finished(first.request_id)
+    assert engine._resident_count == 2
+    assert not dispatch(engine).requests
+    assert not engine._capacity_waiters
+    assert engine._resident_count == 3
+    third = engine._resident_windows["third"]
+    assert len(third) == 2 and third[0] == second[0] and third[1] != second[1]
+    engine.request_finished("third")
+    assert engine._resident_count == 2
+    engine.request_finished("second")
+    assert not engine._resident_count
+
+
+def test_shared_mixed_confirmation_at_limit():
+    from ucm.integration.vllm.v2.early_prefetch import _Offer
+
+    engine, req = _resident_request(capacity=2)
+    engine._cache_windows = True
+    keys = engine._resident_windows[req.request_id]
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (1, False)
+    engine._protect_mixed_hits(_Offer("s", 1.0, 384, (*keys, b"miss"), (b"miss",)))
+    assert engine._resident_windows["s"] == keys
+    assert engine._resident_count == 2
+    engine._release_resident("s")
+    assert engine._resident_count == 2
+    engine.request_finished(req.request_id)
+    assert not engine._resident_count

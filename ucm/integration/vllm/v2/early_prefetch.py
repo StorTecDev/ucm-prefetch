@@ -133,7 +133,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         end = (state.hbm_hit_tokens + tokens) // chunk
         width = len(self.shards_by_policy[RestorePolicy.FA])
         room = self._resident_limit - self._resident_count
-        if (end - start) * width > room + len(self._resident_windows.get(key, ())):
+        required = (end - start) * width
+        if required > room + len(self._resident_windows.get(key, ())):
+            # A temporarily full pin budget can recover on a later release.
+            # A prefix larger than the entire budget must use demand instead.
+            if required <= self._resident_limit:
+                self._defer(key, self._resident_since[key])
             return
         # The same scheduler owns lookup and eviction. No intervening Store
         # allocation may invalidate the resident-only observation before pinning.
@@ -396,6 +401,17 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if len(self._pending_jobs) < pending:
             self._capacity_generation += 1
 
+    def _defer(self, key: str, entered: float) -> None:
+        # The retry record owns no storage. Keep separately bounded resident
+        # holds across a refusal, including earlier partial IO.
+        self._deferrals += 1
+        self._capacity_waiters[key] = _CapacityWaiter(
+            entered,
+            self._capacity_generation,
+            self._request_states[key].request.num_preemptions,
+            key in self._continuations,
+        )
+
     def _take_retries(self) -> dict[str, _CapacityWaiter]:
         # A single release can wake a long queue. Limit fresh Store lookups per
         # model step and rotate refused requests behind older opportunities.
@@ -417,6 +433,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 or state.request.skip_reading_external_kv
             ):
                 self._release_resident(key)
+                if self._leases is not None and (state is None or not state.pending_job_count):
+                    self._leases.release(key)
                 continue
             retries[key] = waiter
         return retries
@@ -488,15 +506,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             # A direct one-shot probe has no waiting-queue age to restore.
             if not self._retry_enabled or entered is None:
                 return False
-            self._deferrals += 1
-            # The retry record owns no storage. Keep separately bounded
-            # resident holds across a refusal, including earlier partial IO.
-            self._capacity_waiters[request_id] = _CapacityWaiter(
-                entered,
-                self._capacity_generation,
-                self._request_states[request_id].request.num_preemptions,
-                request_id in self._continuations,
-            )
+            self._defer(request_id, entered)
             return False
         job_id = self._allocate_job_id()
         self._track_prepared_job(

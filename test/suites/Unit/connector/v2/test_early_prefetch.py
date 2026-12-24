@@ -772,3 +772,31 @@ def test_partial_mixed_pin_returns_on_failed_prefetch():
     assert not dispatch(engine).requests
     store.finish_load.assert_called_once_with((b"r:0",), False)
     assert not engine._resident_count
+
+
+def test_full_l1_waiter_retries_protection_only_after_pin_release():
+    engine, first = _resident_request(capacity=2)
+    second = request("second")
+    engine.on_new_request(second)
+    engine.prepare_waiting()
+    assert "second" in engine._capacity_waiters
+    assert engine._resident_count == 2
+    engine._lookup_hit_tokens.reset_mock()
+    assert not dispatch(engine).requests
+    engine._lookup_hit_tokens.assert_not_called()
+    assert engine.get_num_new_matched_tokens(second, 0) == (256, False)
+    engine.request_finished(first.request_id)
+    assert not dispatch(engine).requests
+    assert len(engine._resident_windows["second"]) == 2
+    assert not engine._capacity_waiters
+    assert engine._resident_count == 2
+    engine._store_scheduler.prepare_prefetch.assert_not_called()
+    engine.request_finished("second")
+    assert engine._resident_count == 0
+
+
+def test_prefix_too_large_for_pin_budget_stays_on_demand():
+    engine, req = _resident_request(capacity=1)
+    assert not engine._capacity_waiters
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    engine._store_scheduler.prepare_load.assert_not_called()

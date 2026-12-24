@@ -44,9 +44,9 @@ python3 -c 'from ucm._libs import ucm_proxy; print(ucm_proxy.__file__)'
 
 The proxy must resolve inside the temporary tree. The links only expose the native build to the matching Python source. No installed vLLM or UCM files are replaced.
 
-## Optional lookup observer
+## Early POSIX support
 
-From the temporary source directory above, compile the extension against the same V2 headers and fmt version used by the proxy. The plugin is separate from the upstream CMake targets. For deployment, install the matching shared library next to the proxy on every process. Never copy a simulator runtime into a hardware deployment.
+The lease helper is required for early Cache and Posix. Enabling observation in the pipeline is optional. From the temporary source directory above, compile the extension against the same V2 headers and fmt version used by the proxy. The plugin is separate from the upstream CMake targets. For deployment, install the matching shared library next to the proxy on every process. Never copy a simulator runtime into a hardware deployment.
 
 ```bash
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared \
@@ -70,7 +70,7 @@ python3 -B -m pytest -q --confcutdir=test/suites/Unit/connector/v2 \
 - `test_early_mixed.py` checks full-prefill fit, window ownership, unsuccessful admission, missing ranges and the first-layer gate.
 - `test_early_native.py` builds a local two-layer model configuration without weights. It creates a real V2 Cache and POSIX store, dumps and offloads two blocks, opens a fresh cache domain, then uses the real vLLM scheduler, native worker and CPU KV tensors. The passing path checks all 16,384 restored bytes. Additional cases check a full step, the 50% boundary, insufficient budget, and an early-only step with no scheduled tokens.
 - The same native fixture covers synchronous bulk loading, the default early switch, both demand modes with prefetch explicitly off and the stock scheduler selection.
-- `test_early_worker.py` checks layer advancement, missing callbacks, failure protection, teardown and the example YAML. `test_early_observer.py` checks scoring and a real lookup with the optional plugin.
+- `test_early_worker.py` checks layer advancement, missing callbacks, failure protection, teardown and the example YAML. `test_early_observer.py` checks scoring, shared read leases and mixed-hit protection with the native plugin. The single-slot retry case in `test_early_native.py` also verifies the transferred bytes.
 - The rest of the directory covers upstream connector behavior, layouts, transfer planning and receipts. Verify the test summary has no skips when both opt-ins are set. The example YAML is resolved relative to the test checkout.
 
 The functional test does not run model inference or measure performance. Before deployment, verify the target platform's attention callbacks, rank topology, cancellation during real DMA, outputs, TTFT and throughput under a controlled workload. See [README.md](README.md) for enablement and limits.

@@ -707,3 +707,68 @@ def test_lease_conflict_never_reports_an_unprotected_hit():
     engine._lookup_hit_tokens.assert_not_called()
     engine._store_scheduler.prepare_prefetch.assert_not_called()
     assert not engine.has_pending_push_work()
+
+
+def test_mixed_hits_stay_pinned_through_refusal_retry_and_handoff():
+    engine = scheduler(ranks=2)
+    engine._cache_windows = True
+    engine._resident_limit = 2
+    req = request("wait")
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(b"owner:0",), (), (b"wait:1",)]
+    engine.on_new_request(request("owner", 1))
+    engine.on_new_request(req)
+    # Only wait:0 is resident. Do not pin the producer's pending key.
+    store.lookup_on_prefix.side_effect = lambda keys: (0, keys != (b"wait:0",))
+    engine.prepare_waiting()
+    store.prepare_load.assert_called_once_with((b"wait:0",))
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert engine._resident_count == 1
+    assert store.prepare_prefetch.call_count == 2
+    engine.request_finished("owner")
+    job = dispatch(engine).requests["wait"].prefetch_job
+    complete(engine, job, rank=1)
+    assert engine._resident_count == 1
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    complete(engine, job)
+    assert engine._resident_count == 2
+    keys = (b"wait:0", b"wait:1")
+    assert engine._resident_windows["wait"] == keys
+    assert store.prepare_load.call_count == 2
+    plan = engine._prepare_load_plan("wait", _load_plan(keys))
+    assert engine._resident_count == 0
+    engine.request_finished("wait")
+    complete(engine, plan.prepared_job)
+    store.finish_load.assert_not_called()
+    complete(engine, plan.prepared_job, rank=1)
+    store.finish_load.assert_called_once_with(keys, True)
+
+
+def test_unpublished_shared_fill_cannot_be_pinned_or_released_as_ready():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 2
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    engine.on_new_request(request("shared", 1))
+    job = dispatch(engine).requests["shared"].prefetch_job
+    complete(engine, job)
+    store.prepare_load.assert_not_called()
+    engine.request_finished("shared")
+    store.finish_load.assert_not_called()
+
+
+def test_partial_mixed_pin_returns_on_failed_prefetch():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 1
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda keys: (0, keys != (b"r:0",))
+    store.prepare_prefetch.side_effect = [(b"r:1",)]
+    engine.on_new_request(request("r"))
+    job = dispatch(engine).requests["r"].prefetch_job
+    assert engine._resident_count == 1
+    complete(engine, job, success=False)
+    assert not dispatch(engine).requests
+    store.finish_load.assert_called_once_with((b"r:0",), False)
+    assert not engine._resident_count

@@ -132,7 +132,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         start = state.hbm_hit_tokens // chunk
         end = (state.hbm_hit_tokens + tokens) // chunk
         width = len(self.shards_by_policy[RestorePolicy.FA])
-        if (end - start) * width > self._resident_limit - self._resident_count:
+        room = self._resident_limit - self._resident_count
+        if (end - start) * width > room + len(self._resident_windows.get(key, ())):
             return
         # The same scheduler owns lookup and eviction. No intervening Store
         # allocation may invalidate the resident-only observation before pinning.
@@ -142,10 +143,20 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self.shards_by_group,
         )
         keys = tuple(k for shard in shards for k in shard.ucm_keys)
-        if not keys:
+        self._pin_ready(key, keys)
+        current = self._resident_windows.get(key, ())
+        if current != keys and len(current) == len(keys) and set(current) == set(keys):
+            # Partial grants arrive in IO order. V2 dispatch is shard-major.
+            self._resident_windows[key] = keys
+
+    def _pin_ready(self, key: str, keys: tuple[bytes, ...]) -> None:
+        current = self._resident_windows.get(key, ())
+        pinned = set(current)
+        fresh = tuple(k for k in dict.fromkeys(keys) if k not in pinned)
+        if not fresh or len(fresh) > self._resident_limit - self._resident_count:
             return
         try:
-            self._store_scheduler.prepare_load(keys)
+            self._store_scheduler.prepare_load(fresh)
         except (StoreIOError, self._store_scheduler._proxy.UcmError) as exc:
             log_store_failure(
                 logger,
@@ -156,8 +167,44 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 level=logging.WARNING,
             )
             return
-        self._resident_windows[key] = keys
-        self._resident_count += len(keys)
+        self._resident_windows[key] = current + fresh
+        self._resident_count += len(fresh)
+
+    def _pin_confirmed(
+        self, key: str, entered: float, keys: tuple[bytes, ...]
+    ) -> None:
+        # A joined mixed load may keep a successful prefetch unpublished.
+        # Taking another PrepareLoad on a pending reservation would prevent its
+        # last holder from publishing it. Only acquire published L1 slots.
+        if not keys or self._resident_count >= self._resident_limit:
+            return
+        try:
+            end, lower = self._store_scheduler.lookup_on_prefix(keys)
+        except (StoreIOError, self._store_scheduler._proxy.UcmError) as exc:
+            log_store_failure(
+                logger, exc, "Cannot verify resident keys for %s", key,
+                client=self._store_scheduler, level=logging.WARNING,
+            )
+            return
+        if not lower and end + 1 == len(keys):
+            self._pin_ready(key, keys)
+            if self._resident_windows.get(key):
+                self._resident_since[key] = entered
+
+    def _protect_mixed_hits(self, offer: _Offer) -> None:
+        if not self._cache_windows or self._resident_count >= self._resident_limit:
+            return
+        if offer.lower_keys is None:
+            # Cache without the observer exposes one tier bit per lookup.
+            # Never infer residency from a missing or ambiguous observation.
+            for block in offer.keys:
+                self._pin_confirmed(offer.request_id, offer.entered, (block,))
+            return
+        if offer.keys == offer.lower_keys:
+            return
+        lower = set(offer.lower_keys)
+        resident = tuple(block for block in offer.keys if block not in lower)
+        self._pin_confirmed(offer.request_id, offer.entered, resident)
 
     def _finish_unused_load(self, keys: tuple[bytes, ...]) -> None:
         self._store_scheduler.finish_load(keys, False)
@@ -277,9 +324,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     ) -> _Offer | None:
         state = self._request_states[key]
         if state.finished or state.request.skip_reading_external_kv:
+            self._release_resident(key)
             return None
+        if state.num_preemptions != state.request.num_preemptions:
+            self._release_resident(key)
         self._refresh_attempt(state)
-        observer = self._observer if rank else None
+        observer = self._observer if rank or self._resident_limit else None
         active = observer is not None and observer.begin()
         lower = None
         try:
@@ -289,10 +339,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 lower = observer.end()
         if not keys:
             if tokens:
-                self._resident_windows[key] = ()
+                self._resident_windows.setdefault(key, ())
                 self._resident_since[key] = entered
                 if self._resident_limit:
                     self._hold_resident(key, tokens)
+            else:
+                self._release_resident(key)
             return None
         # A score is a snapshot. The full prefix still goes to PreparePrefetch
         # because earlier grants can evict a key before this offer is admitted.
@@ -318,8 +370,29 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _complete_ready_jobs(self) -> None:
         # V2 closes windows only after all expected ranks report. A callback
         # alone (including a duplicate receipt) does not imply available space.
+        completed = []
+        if self._cache_windows and self._resident_count < self._resident_limit:
+            for job in self._pending_jobs.values():
+                if (
+                    job.operation is JobOperation.PREFETCH
+                    and not job.failed
+                    and job.completed_ranks == self._expected_worker_ranks
+                ):
+                    completed.append(job)
         pending = len(self._pending_jobs)
         super()._complete_ready_jobs()
+        for job in completed:
+            key = job.request_id
+            state = self._request_states.get(key)
+            entered = self._continuations.get(key, self._resident_since.get(key))
+            if (
+                entered is not None
+                and state is not None
+                and not state.finished
+                and state.num_preemptions == state.request.num_preemptions
+                and not state.request.skip_reading_external_kv
+            ):
+                self._pin_confirmed(key, entered, job.prepared_job.ucm_keys)
         if len(self._pending_jobs) < pending:
             self._capacity_generation += 1
 
@@ -343,6 +416,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 or state.request.num_preemptions != waiter.preemptions
                 or state.request.skip_reading_external_kv
             ):
+                self._release_resident(key)
                 continue
             retries[key] = waiter
         return retries
@@ -376,6 +450,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._arrivals.clear()
         for offer in offers:
             key = offer.request_id
+            # Like V1 deferred reservations, ranking itself takes no L1
+            # references for a mixed hit. Revalidate at the actual grant.
+            self._protect_mixed_hits(offer)
             retry = key in retries
             if retry:
                 self._retry_attempts += 1
@@ -412,10 +489,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if not self._retry_enabled or entered is None:
                 return False
             self._deferrals += 1
-            # A shared producer can look exactly like a full cache. Retain no
-            # keys or pins. On release, look up the current prefix and let V2
-            # filter resident and already claimed blocks again.
-            self._release_resident(request_id)
+            # The retry record owns no storage. Keep separately bounded
+            # resident holds across a refusal, including earlier partial IO.
             self._capacity_waiters[request_id] = _CapacityWaiter(
                 entered,
                 self._capacity_generation,
@@ -501,13 +576,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # speculative L1 hit may have been evicted while waiting for a slot.
         hits, lower = self._match(state, num_computed_tokens)
         if key in self._resident_windows:
-            if lower and self._prepare_prefetch(
-                key, lower, hits, self._resident_since[key]
-            ):
-                return None, False
-            if lower or not hits:
-                # A refused window must not consume more prefetch attempts
-                # every time the engine probes the same waiting request.
+            if lower and key not in self._capacity_waiters:
+                if self._prepare_prefetch(key, lower, hits, self._resident_since[key]):
+                    return None, False
+                if key not in self._capacity_waiters:
+                    self._release_resident(key)
+            elif not hits:
                 self._release_resident(key)
         return hits, False
 

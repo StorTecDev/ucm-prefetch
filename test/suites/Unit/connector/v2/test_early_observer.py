@@ -149,14 +149,24 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
         assert [call.args[0] for call in store.prepare_prefetch.call_args_list] == [
             near, cold
         ]
+        assert engine._resident_windows["near"] == (near[0], near[2])
+        assert not engine._resident_windows.get("cold")
+        assert engine._resident_count == 2
+        for key in ("near", "cold"):
+            assert engine._leases.covers(key, engine._request_states[key].chunk_hashes)
         assert meta.requests["near"].prefetch_job.ucm_keys == near[1:2]
         assert meta.requests["cold"].prefetch_job.ucm_keys == cold
         assert (engine._ranked_offers, engine._partial_offers) == (2, 1)
         assert engine._observation_misses == 0
         _complete_step(worker, engine, group, meta)
+        assert engine._resident_count == 6
+        assert set(engine._resident_windows["near"]) == set(near)
+        assert engine._resident_windows["cold"] == cold
         assert store.lookup_on_prefix(near + cold) == (5, False)
         meta = scheduler.schedule().kv_connector_metadata
         _complete_step(worker, engine, group, meta)
+        assert engine._resident_count == 0
+        assert not engine._resident_windows
         for name, part, payload in (
             ("cold", cold, source[: 3 * size]),
             ("near", near, source[3 * size :]),

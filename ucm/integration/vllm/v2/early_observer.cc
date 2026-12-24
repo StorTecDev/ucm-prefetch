@@ -1,18 +1,12 @@
 // A passive V2 Store between Cache and Posix. The public prefix verdict
 // collapses all tiers into one bit, but this call still has the missing keys.
 #include <algorithm>
-#include <cerrno>
-#include <cstring>
-#include <fcntl.h>
-#include <functional>
-#include <string_view>
 #include <cstdint>
 #include <new>
 #include <utility>
 #include <vector>
 
 #include "store.h"
-#include "../../../store/detail/type/types.h"
 
 namespace UC::Store {
 namespace {
@@ -116,29 +110,5 @@ extern "C" UC_EXPORT std::int64_t UCEndPrefixObservation(const void** data)
     scope.active = false;
     *data = valid ? scope.hits.data() : nullptr;
     return valid ? static_cast<std::int64_t>(scope.hits.size()) : -1;
-}
-
-// V1 cleaners lock the same byte exclusively before unlinking. OFD ownership
-// is essential: closing one request must not drop another request's lease.
-extern "C" UC_EXPORT int UCLockPrefix(const int* fds, std::size_t roots, const unsigned char* packed,
-                                      std::size_t count) noexcept
-{
-    if (!fds || !roots || !packed) { return EINVAL; }
-    for (std::size_t i = 0; i < count; ++i) {
-        Detail::BlockId key;
-        std::memcpy(key.data(), packed + i * key.size(), key.size());
-        const auto hash = Detail::BlockIdHasher{}(key);
-        const auto legacy = hash % roots;
-        const auto current = static_cast<unsigned char>(key.front()) % roots;
-        struct flock lock {};
-        lock.l_type = F_RDLCK;
-        lock.l_whence = SEEK_SET;
-        lock.l_start = static_cast<off_t>(hash & 0x3fffffffffffffffULL);
-        lock.l_len = 1;
-        if (::fcntl(fds[legacy], F_OFD_SETLK, &lock) < 0) { return errno; }
-        // V2 maps a key to its first byte, while a V1 sweeper uses its hash.
-        if (current != legacy && ::fcntl(fds[current], F_OFD_SETLK, &lock) < 0) { return errno; }
-    }
-    return 0;
 }
 }  // namespace UC::Store

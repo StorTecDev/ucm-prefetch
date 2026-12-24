@@ -310,6 +310,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             engine.on_new_request(request("producer", 17, 9))
         scheduler.add_request(pending)
         if mode == "retry":
+            assert not (tmp_path / ".ucm_read_leases").exists()
             empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
             first = engine.build_connector_meta(empty)
             assert list(first.requests) == ["producer"]
@@ -327,6 +328,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
             plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
             _verify_layers(worker, plan, keys, size, source)
+            assert not (tmp_path / ".ucm_read_leases").exists()
             return
         if normal:
             scheduler.add_request(request("normal", normal, 5))

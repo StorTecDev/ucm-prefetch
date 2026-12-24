@@ -30,11 +30,15 @@ Omit both scheduler options for ordinary early. To return to stock V2, remove th
 
 Use V2's `cache_prefetch_window_ratio` and `cache_load_exclusive_buffer_number` to control headroom. V1 broker and layout settings have no mapping here. Prefetch requires a lower tier and a positive native prefetch budget.
 
-### Shared read leases and optional HRRN observation
+### Optional HRRN work observation
 
-For early full-attention Cache and Posix, build the [support library](REPRODUCE.md#early-posix-support) and install it next to the proxy. The scheduler uses its lease helper with both pipelines. Stock V2 is unchanged. Select `Cache|LookupObserver|Posix` to expose the missing subsequence during the existing prefix lookup. Without that observation the scheduler checks individual keys before pinning mixed hits.
+The default `Cache|Posix` works without an extra library. To reproduce the observed work estimate from `be829d4c`, build the optional [Store plugin](REPRODUCE.md#optional-lookup-observer) and set `store_pipeline: "Cache|LookupObserver|Posix"`. The observer forwards the same lower-tier lookup and exposes its result to the calling thread. It does not issue an additional read. Install the plugin on all processes before selecting this pipeline.
 
-The scheduler takes nonblocking shared OFD locks before lookup. The persistent `.ucm_read_leases` inode and V1 block hash must agree with the cleaner. Never unlink that file while services use the backend. A conflicting remover forces recomputation for that probe. These advisory locks cannot prevent deletion by an uncooperative writer, including upstream Posix failed-write cleanup. When V1 and V2 backend selection differs, both lease locations are covered.
+### Scope of protection
+
+The adapter protects published L1 hits with V2 load windows. It uses the observer to identify resident keys within a mixed prefix, or checks individual keys before pinning when the observer is absent.
+
+Use an isolated Posix directory without an external cleaner. This backend exposes no cooperative lease between lookup and prefetch admission. The adapter creates no file locks. Any future backend lease must pair reader acquisition with removal and release on that backend. Readability after PrepareLoad and coordination with eviction belong to the Store. An L1 pin does not prevent L2 deletion.
 
 ## Preparation and HRRN
 

@@ -676,3 +676,34 @@ def test_capacity_retry_recheck_denied_until_demand_window_closes():
     engine._lookup_hit_tokens.return_value = (256, (b"b",))
     assert list(dispatch(engine).requests) == ["warm"]
     assert store.prepare_prefetch.call_count == 2
+
+
+def test_lease_outlives_cancel_until_last_prefetch_receipt():
+    engine = scheduler(ranks=2)
+    leases = engine._leases = Mock()
+    leases.covers.return_value = False
+    engine._lookup_keys = Mock(return_value=(bytes(16),))
+    req = request("reader")
+    engine.on_new_request(req)
+    job = dispatch(engine).requests["reader"].prefetch_job
+    leases.acquire.assert_called_once()
+    engine.request_finished("reader")
+    complete(engine, job, rank=1)
+    leases.release.assert_not_called()
+    complete(engine, job, rank=0)
+    leases.release.assert_called_once_with("reader")
+
+
+def test_lease_conflict_never_reports_an_unprotected_hit():
+    engine = scheduler()
+    leases = engine._leases = Mock()
+    leases.covers.return_value = False
+    leases.acquire.side_effect = BlockingIOError()
+    engine._lookup_keys = Mock(return_value=(bytes(16),))
+    engine._lookup_hit_tokens = Mock()
+    req = request("conflict")
+    engine.on_new_request(req)
+    assert engine.get_num_new_matched_tokens(req, 0) == (0, False)
+    engine._lookup_hit_tokens.assert_not_called()
+    engine._store_scheduler.prepare_prefetch.assert_not_called()
+    assert not engine.has_pending_push_work()

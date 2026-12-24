@@ -165,3 +165,30 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("UCM_V2_OBSERVER_TEST") != "1", reason="Requires the lease library"
+)
+def test_read_lease_is_shared_and_last_owner_unblocks_removal(tmp_path):
+    import fcntl
+    from pathlib import Path
+
+    from ucm.integration.vllm.v2 import early_lookup
+
+    proxy = Path(early_lookup.__file__).parents[3] / "_libs" / "proxy"
+    leases = early_lookup.PrefixReadLeases(str(proxy), (str(tmp_path),))
+    keys = (bytes(16), bytes(range(16)))
+    leases.acquire("a", keys, keys)
+    leases.acquire("b", keys, keys)
+    with (tmp_path / ".ucm_read_leases").open("r+b") as writer:
+        for key in ("a", "b"):
+            with pytest.raises(BlockingIOError):
+                fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            leases.release(key)
+        fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            leases.acquire("conflict", keys, keys)
+        assert not leases.covers("conflict", keys)
+    leases.acquire("conflict", keys, keys)
+    leases.release("conflict")

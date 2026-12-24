@@ -14,7 +14,7 @@ from ucm.logger import init_logger
 
 from .connector_scheduler import JobOperation, RequestState, UCMConnectorScheduler
 from .dispatch_planner import _build_shard_plans
-from .early_lookup import PrefixObserver, scoring_keys
+from .early_lookup import PrefixObserver, PrefixReadLeases, scoring_keys
 from .kv_cache_spec import RestorePolicy
 from .store_client import StoreIOError, log_store_failure
 
@@ -82,6 +82,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._resident_limit = 0
         self._resident_count = 0
         self._observer: PrefixObserver | None = None
+        self._leases: PrefixReadLeases | None = None
         self._ranked_offers = 0
         self._partial_offers = 0
         self._observation_misses = 0
@@ -104,6 +105,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return
         if observed:
             self._observer = PrefixObserver(self._store_scheduler._proxy.__file__)
+        roots = cfg.get("storage_backends")
+        if roots and self.context.use_prefetch:
+            self._leases = PrefixReadLeases(
+                self._store_scheduler._proxy.__file__, tuple(roots)
+            )
         self._cache_windows = True
         block_size = next(iter(metadata.values())).cache_block_size
         # V2 Pipeline::Create aligns slots even when the model's negotiated
@@ -213,6 +219,38 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                     request_state.num_tokens,
                 )
 
+    def _protect_lookup(self, state: RequestState) -> bool:
+        # Match V1's acquire-before-lookup ordering. The actual hit boundary
+        # can shrink or grow, so cover the attempt's entire reusable prefix.
+        if self._leases is None:
+            return True
+        key = str(state.request.request_id)
+        if self._leases.covers(key, state.chunk_hashes):
+            return True
+        limit = max(state.num_tokens - self._recompute_tokens, 0) // self.spec.chunk_size
+        hashes = state.chunk_hashes[:limit]
+        if not hashes:
+            return True
+        try:
+            self._leases.acquire(
+                key, state.chunk_hashes, self._lookup_keys(hashes, RestorePolicy.FA)
+            )
+        except OSError as exc:
+            # A conflicting remover must win over an unprotected cache hit.
+            logger.warning("Early read lease unavailable for %s (errno=%s)", key, exc.errno)
+            return False
+        return True
+
+    def _close_finished_request(self, request_id: str, state: RequestState) -> None:
+        # A cancelled request can still have a worker opening its L2 file.
+        if (
+            self._leases is not None
+            and not state.pending_job_count
+            and (state.finished or state.prefetch_failed)
+        ):
+            self._leases.release(request_id)
+        super()._close_finished_request(request_id, state)
+
     def _match(
         self, request_state: RequestState, num_computed_tokens: int
     ) -> tuple[int, tuple[bytes, ...]]:
@@ -220,6 +258,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if (
             request_state.request.skip_reading_external_kv
             or request_state.prefetch_failed
+            or not self._protect_lookup(request_state)
         ):
             return 0, ()
         hit_tokens, prefetch_keys = self._lookup_hit_tokens(
@@ -227,11 +266,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             request_state.num_tokens,
             num_computed_tokens,
         )
-        return (
-            (hit_tokens, prefetch_keys)
-            if hit_tokens > self.load_threshold_tokens
-            else (0, ())
-        )
+        if hit_tokens > self.load_threshold_tokens:
+            return hit_tokens, prefetch_keys
+        if self._leases is not None and not request_state.pending_job_count:
+            self._leases.release(str(request_state.request.request_id))
+        return 0, ()
 
     def _offer(
         self, key: str, entered: float, *, rank: bool = False
@@ -443,6 +482,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._release_resident(key)
             self._refresh_attempt(state)
             state.hbm_hit_tokens = num_computed_tokens
+            if self._leases is not None and not state.pending_job_count:
+                self._leases.release(key)
             return 0, False
         if self._arrivals:
             self.prepare_waiting()
@@ -532,4 +573,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 self._partial_offers,
                 self._observation_misses,
             )
+        if self._leases is not None:
+            for key, state in self._request_states.items():
+                if not state.pending_job_count:
+                    self._leases.release(key)
         super().shutdown()

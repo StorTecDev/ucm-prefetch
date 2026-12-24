@@ -352,7 +352,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         request_id: str,
         prefetch_keys: tuple[bytes, ...],
         external_hit_tokens: int,
-        entered: float,
+        entered: float | None = None,
     ) -> bool:
         if not self.context.use_prefetch:
             return False
@@ -369,7 +369,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             return False
         if not accepted_keys:
-            if not self._retry_enabled:
+            # A direct one-shot probe has no waiting-queue age to restore.
+            if not self._retry_enabled or entered is None:
                 return False
             self._deferrals += 1
             # A shared producer can look exactly like a full cache. Retain no

@@ -83,7 +83,7 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
     def _withdraw(self, key: str) -> None:
         reservation = self._reservations.pop(key, None)
         if reservation is not None:
-            self._store_scheduler.finish_load(reservation.keys, False)
+            self._finish_unused_load(reservation.keys)
 
     def request_finished(self, request_id: str) -> None:
         self._withdraw(str(request_id))

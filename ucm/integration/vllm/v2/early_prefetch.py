@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_MAX_RETRIES_PER_STEP = 8
+
 
 @dataclass(frozen=True)
 class _Offer:
@@ -45,6 +48,14 @@ class _Offer:
         return -ratio, self.entered, self.request_id
 
 
+@dataclass(frozen=True)
+class _CapacityWaiter:
+    entered: float
+    generation: int
+    preemptions: int
+    continuation: bool
+
+
 class EarlyConnectorScheduler(UCMConnectorScheduler):
     """Prepare waiting requests even when the engine's compute budget is full.
 
@@ -56,6 +67,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         super().__init__(context, recompute_tokens=recompute_tokens)
         self._arrivals: dict[str, float] = {}
         self._continuations: dict[str, float] = {}
+        self._capacity_waiters: OrderedDict[str, _CapacityWaiter] = OrderedDict()
+        self._capacity_generation = 0
+        self._retry_enabled = self.context.use_prefetch
+        self._deferrals = 0
+        self._retry_attempts = 0
+        self._retry_grants = 0
+        self._resident_since: dict[str, float] = {}
         # Empty values mark a resident lookup that could not take a window.
         # It still needs V2's lower-tier check at demand time.
         self._resident_windows: dict[str, tuple[bytes, ...]] = {}
@@ -79,6 +97,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         pipeline = str(cfg.get("store_pipeline", ""))
         stores = [store.strip().lower() for store in pipeline.split("|")]
         observed = stores == ["cache", "lookupobserver", "posix"]
+        self._retry_enabled = False
         if not observed and stores != ["cache", "posix"]:
             return
         if set(self.groups_by_policy) != {RestorePolicy.FA}:
@@ -96,6 +115,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # Leave space for both the native prefetch budget and demand reserve.
         ratio = float(cfg.get("cache_prefetch_window_ratio", 0.25))
         budget = math.ceil(slots * ratio)
+        self._retry_enabled = self.context.use_prefetch and budget > 0
         exclusive = int(cfg.get("cache_load_exclusive_buffer_number", 1024))
         reserve = min(exclusive, slots // 2)
         self._resident_limit = max(0, min(budget, slots - budget - reserve))
@@ -133,10 +153,15 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._resident_windows[key] = keys
         self._resident_count += len(keys)
 
+    def _finish_unused_load(self, keys: tuple[bytes, ...]) -> None:
+        self._store_scheduler.finish_load(keys, False)
+        self._capacity_generation += 1
+
     def _release_resident(self, key: str) -> None:
+        self._resident_since.pop(key, None)
         keys = self._resident_windows.pop(key, ())
         if keys:
-            self._store_scheduler.finish_load(keys, False)
+            self._finish_unused_load(keys)
             self._resident_count -= len(keys)
 
     def _prepare_load_plan(
@@ -150,6 +175,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 self._allocate_job_id(), JobOperation.LOAD, request_id, keys
             )
             del self._resident_windows[request_id]
+            self._resident_since.pop(request_id, None)
             self._resident_count -= len(keys)
             return replace(plan, prepared_job=job)
         try:
@@ -225,6 +251,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if not keys:
             if tokens:
                 self._resident_windows[key] = ()
+                self._resident_since[key] = entered
                 if self._resident_limit:
                     self._hold_resident(key, tokens)
             return None
@@ -249,8 +276,44 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # rescore a partially admitted request while it waits for capacity.
         return sorted(offers, key=lambda offer: offer.priority(now))
 
-    def prepare_waiting(self) -> None:
+    def _complete_ready_jobs(self) -> None:
+        # V2 closes windows only after all expected ranks report. A callback
+        # alone (including a duplicate receipt) does not imply available space.
+        pending = len(self._pending_jobs)
+        super()._complete_ready_jobs()
+        if len(self._pending_jobs) < pending:
+            self._capacity_generation += 1
+
+    def _take_retries(self) -> dict[str, _CapacityWaiter]:
+        # A single release can wake a long queue. Limit fresh Store lookups per
+        # model step and rotate refused requests behind older opportunities.
+        retries = {}
+        for _ in range(_MAX_RETRIES_PER_STEP):
+            if not self._capacity_waiters:
+                break
+            oldest = next(iter(self._capacity_waiters.values()))
+            if oldest.generation == self._capacity_generation:
+                break
+            key, waiter = self._capacity_waiters.popitem(last=False)
+            state = self._request_states.get(key)
+            if (
+                state is None
+                or state.finished
+                or state.prefetch_failed
+                or state.prefetch_job_id is not None
+                or state.request.num_preemptions != waiter.preemptions
+                or state.request.skip_reading_external_kv
+            ):
+                continue
+            retries[key] = waiter
+        return retries
+
+    def prepare_waiting(self, *, retry_capacity: bool = False) -> None:
         """Freeze each HRRN round and backfill while older jobs are in flight."""
+        retries = self._take_retries() if retry_capacity else {}
+        for key, waiter in retries.items():
+            queue = self._continuations if waiter.continuation else self._arrivals
+            queue[key] = waiter.entered
         if not self._arrivals and not self._continuations:
             return
         # A partial acceptance must not demote an existing request to the
@@ -274,11 +337,14 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._arrivals.clear()
         for offer in offers:
             key = offer.request_id
-            if self._prepare_prefetch(key, offer.keys, offer.tokens):
+            retry = key in retries
+            if retry:
+                self._retry_attempts += 1
+            if self._prepare_prefetch(key, offer.keys, offer.tokens, offer.entered):
                 self._continuations[key] = offer.entered
+                if retry:
+                    self._retry_grants += 1
             else:
-                # Zero acceptance can also mean shared in-flight data.
-                # Leave demand loading available instead of spinning for quota.
                 self._continuations.pop(key, None)
 
     def _prepare_prefetch(
@@ -286,6 +352,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         request_id: str,
         prefetch_keys: tuple[bytes, ...],
         external_hit_tokens: int,
+        entered: float,
     ) -> bool:
         if not self.context.use_prefetch:
             return False
@@ -302,6 +369,19 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             return False
         if not accepted_keys:
+            if not self._retry_enabled:
+                return False
+            self._deferrals += 1
+            # A shared producer can look exactly like a full cache. Retain no
+            # keys or pins. On release, look up the current prefix and let V2
+            # filter resident and already claimed blocks again.
+            self._release_resident(request_id)
+            self._capacity_waiters[request_id] = _CapacityWaiter(
+                entered,
+                self._capacity_generation,
+                self._request_states[request_id].request.num_preemptions,
+                request_id in self._continuations,
+            )
             return False
         job_id = self._allocate_job_id()
         self._track_prepared_job(
@@ -356,6 +436,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         ):
             # The demand is independent of this prefetch. Keep its native
             # parent alive until all ranks acknowledge it, even after finish.
+            self._capacity_waiters.pop(key, None)
             self._arrivals.pop(key, None)
             self._continuations.pop(key, None)
             self._release_resident(key)
@@ -371,13 +452,16 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if state.prefetch_job_id is not None:
                 return None, False
         if state.num_preemptions != request.num_preemptions:
+            self._capacity_waiters.pop(key, None)
             self._release_resident(key)
         self._refresh_attempt(state)
         # Only the demand probe knows the engine's actual HBM prefix. A
         # speculative L1 hit may have been evicted while waiting for a slot.
         hits, lower = self._match(state, num_computed_tokens)
         if key in self._resident_windows:
-            if lower and self._prepare_prefetch(key, lower, hits):
+            if lower and self._prepare_prefetch(
+                key, lower, hits, self._resident_since[key]
+            ):
                 return None, False
             if lower or not hits:
                 # A refused window must not consume more prefetch attempts
@@ -385,10 +469,20 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 self._release_resident(key)
         return hits, False
 
+    def update_state_after_alloc(
+        self, request: Request, num_external_tokens: int
+    ) -> None:
+        # A probe may be followed by a failed HBM allocation. Only a committed
+        # demand path supersedes the speculative opportunity.
+        super().update_state_after_alloc(request, num_external_tokens)
+        self._capacity_waiters.pop(str(request.request_id), None)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMConnectorMetadata:
-        self.prepare_waiting()
+        # Retry after normal scheduling so quota recovery cannot turn this
+        # step's demand hit into a wait for speculative IO.
+        self.prepare_waiting(retry_capacity=bool(self._capacity_waiters))
         order = tuple(
             job.request_id for job in self._undispatched_prefetch_jobs.values()
         )
@@ -413,9 +507,21 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._prefetch_ends.pop(str(request_id), None)
         self._arrivals.pop(str(request_id), None)
         self._continuations.pop(str(request_id), None)
+        self._capacity_waiters.pop(str(request_id), None)
+        pending = len(self._pending_jobs)
         super().request_finished(request_id)
+        if len(self._pending_jobs) < pending:
+            # Cancellation before dispatch has no worker completion callback.
+            self._capacity_generation += 1
 
     def shutdown(self) -> None:
+        self._capacity_waiters.clear()
+        logger.info(
+            "Early capacity retries: deferred=%d attempted=%d granted=%d",
+            self._deferrals,
+            self._retry_attempts,
+            self._retry_grants,
+        )
         for key in tuple(self._resident_windows):
             self._release_resident(key)
         if self._observer is not None:

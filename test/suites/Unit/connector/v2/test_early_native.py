@@ -20,7 +20,9 @@ pytestmark = [
 ]
 
 
-def _make_scheduler(path, *, mixed=True, prefetch=None, layerwise=True, early=True):
+def _make_scheduler(
+    path, *, mixed=True, prefetch=None, layerwise=True, early=True, single_slot=False
+):
     import torch
     from transformers import LlamaConfig
     from vllm.config import (
@@ -67,6 +69,10 @@ def _make_scheduler(path, *, mixed=True, prefetch=None, layerwise=True, early=Tr
         "posix_io_engine": "psync",
         "posix_capacity_gb": 1,
     }
+    if single_slot:
+        # The native quota rounds up. This ratio leaves exactly one window
+        # in the 1 GiB simulated cache, independent of its aligned slot size.
+        store["cache_prefetch_window_ratio"] = 1e-6
     kv = KVTransferConfig(
         kv_connector="UCMConnector",
         kv_connector_module_path="ucm.integration.vllm.v2.early_adapter",
@@ -213,6 +219,7 @@ def _complete_step(worker, engine, group, meta):
         (32, 144, False, "mixed"),
         (128, 80, False, "mixed"),
         (0, 80, False, "early"),
+        (0, 80, False, "retry"),
         (0, 80, False, "bulk"),
         (0, 80, True, "demand"),
         (0, 80, True, "bulk_demand"),
@@ -248,6 +255,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         prefetch=None if mode == "early" else prefetch,
         layerwise=not mode.startswith("bulk"),
         early=mode != "standard",
+        single_slot=mode == "retry",
     )
     layout = scheduler.kv_cache_config
     group = layout.kv_cache_groups[0]
@@ -281,7 +289,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert scheduler_cls is UCMConnectorScheduler
     if mixed:
         assert worker_cls is MixedConnectorWorker
-    elif mode == "early":
+    elif mode in ("early", "retry"):
         assert worker_cls is EarlyConnectorWorker
     else:
         assert worker_cls is UCMConnectorWorker
@@ -296,7 +304,30 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert handshake.cache_block_size == size
         engine.set_xfer_handshake_metadata({0: handshake})
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
+        if mode == "retry":
+            # The first request shares only the first block. The second
+            # cannot prefetch its private suffix until the first IO finishes.
+            engine.on_new_request(request("producer", 17, 9))
         scheduler.add_request(pending)
+        if mode == "retry":
+            empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
+            first = engine.build_connector_meta(empty)
+            assert list(first.requests) == ["producer"]
+            assert first.requests["producer"].prefetch_job.ucm_keys == keys[:1]
+            assert "candidate" in engine._capacity_waiters
+            engine.request_finished("producer")
+            _complete_step(worker, engine, group, first)
+            retry = engine.build_connector_meta(empty)
+            assert retry.requests["candidate"].prefetch_job.ucm_keys == keys[1:]
+            assert (engine._retry_attempts, engine._retry_grants) == (1, 1)
+            _complete_step(worker, engine, group, retry)
+            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
+            demand = scheduler.schedule()
+            assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
+            _complete_step(worker, engine, group, demand.kv_connector_metadata)
+            plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
+            _verify_layers(worker, plan, keys, size, source)
+            return
         if normal:
             scheduler.add_request(request("normal", normal, 5))
         output = scheduler.schedule()

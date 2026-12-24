@@ -386,6 +386,7 @@ def test_resident_limit_uses_native_aligned_slots(monkeypatch, ratio, expected):
     )
     engine.set_xfer_handshake_metadata({0: NS(cache_block_size=1_258_752)})
     assert engine._resident_limit == expected
+    assert engine._retry_enabled == (ratio > 0)
 
 
 @pytest.mark.parametrize("last_ok", [True, False])
@@ -511,3 +512,167 @@ def test_arrival_cancellation_clears_undispatched_work():
     engine.request_finished("new")
     assert not engine.has_pending_push_work()
     assert not dispatch(engine).requests
+
+
+def test_capacity_retry_needs_last_rank_and_rechecks_shared_blocks():
+    engine = scheduler(ranks=4)
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(b"owner:0",), (), (), (b"wait:1",)]
+    for key in ("owner", "wait", "shared"):
+        engine.on_new_request(request(key, 1 if key == "owner" else 2))
+    job = dispatch(engine).requests["owner"].prefetch_job
+    engine.request_finished("owner")
+    lookup = engine._lookup_hit_tokens = Mock(
+        side_effect=lambda hashes, *_: (
+            256, (b"wait:1",) if hashes[0] == b"wait:0" else ()
+        )
+    )
+    for rank in (1, 0, 1, 3):
+        complete(engine, job, rank=rank)
+        assert not dispatch(engine).requests
+    lookup.assert_not_called()
+    complete(engine, job, rank=2)
+    meta = dispatch(engine)
+    assert list(meta.requests) == ["wait"]
+    assert meta.requests["wait"].prefetch_job.ucm_keys == (b"wait:1",)
+    assert store.prepare_prefetch.call_count == 4
+    assert not engine._capacity_waiters
+
+
+def test_capacity_retry_no_poll_or_push_and_demand_wins():
+    engine = scheduler()
+    req = request("wait")
+    owner = request("owner", 1)
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(b"owner:0",), ()]
+    engine.on_new_request(owner)
+    engine.on_new_request(req)
+    engine.prepare_waiting()
+    engine.request_finished("owner")
+    assert not engine.has_pending_push_work()
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    engine.update_state_after_alloc(req, 256)
+    assert not dispatch(engine).requests
+    assert not engine._capacity_waiters
+    assert store.prepare_prefetch.call_count == 2
+
+
+def test_capacity_retry_preserves_age_and_waits_for_new_release(monkeypatch):
+    from ucm.integration.vllm.v2 import early_prefetch
+
+    now = 0
+    monkeypatch.setattr(early_prefetch, "time", NS(monotonic=lambda: now))
+    engine = scheduler()
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [
+        (b"first:0",), (), (), (b"second:0",), (b"old:0",), (b"new:0",)
+    ]
+    engine.on_new_request(request("first", 1))
+    engine.on_new_request(request("old", 4))
+    engine.prepare_waiting()
+    engine.request_finished("first")
+    assert not dispatch(engine).requests
+    for _ in range(5):
+        assert not dispatch(engine).requests
+    assert store.prepare_prefetch.call_count == 3
+    engine.on_new_request(request("second", 1))
+    engine.prepare_waiting()
+    engine.request_finished("second")
+    now = 100
+    engine.on_new_request(request("new", 1))
+    now += 1
+    assert list(dispatch(engine).requests) == ["old", "new"]
+
+
+@pytest.mark.parametrize("reason", ["cancel", "preempt", "hbm", "shutdown", "skip"])
+def test_capacity_retry_forgets_obsolete_attempts(reason):
+    engine = scheduler()
+    req = request("old")
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(b"owner:0",), ()]
+    engine.on_new_request(request("owner", 1))
+    engine.on_new_request(req)
+    engine.prepare_waiting()
+    assert "old" in engine._capacity_waiters
+    engine.request_finished("owner")
+    if reason == "cancel":
+        engine.request_finished("old")
+        engine.on_new_request(request("old", skip=True))
+    elif reason == "preempt":
+        req.num_preemptions += 1
+    elif reason == "hbm":
+        assert engine.get_num_new_matched_tokens(req, 256) == (0, False)
+    elif reason == "skip":
+        req.skip_reading_external_kv = True
+    else:
+        engine.shutdown()
+    if reason != "shutdown":
+        assert not dispatch(engine).requests
+    assert not engine._capacity_waiters
+    assert store.prepare_prefetch.call_count == 2
+
+
+def test_capacity_retry_error_is_not_a_refusal():
+    engine = scheduler()
+    engine._store_scheduler._proxy.UcmError = ValueError
+    engine._store_scheduler.prepare_prefetch.side_effect = RuntimeError("backend")
+    req = request("failed")
+    engine.on_new_request(req)
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert not engine._capacity_waiters
+    assert not engine.has_pending_push_work()
+
+
+def test_capacity_retry_after_resident_release_and_partial_refusal():
+    engine, warm = _resident_request()
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(b"a",), (), (b"b",), (b"new",)]
+    engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
+    engine.on_new_request(request("partial"))
+    job = dispatch(engine).requests["partial"].prefetch_job
+    complete(engine, job)
+    engine._lookup_hit_tokens.return_value = (256, (b"b",))
+    assert not dispatch(engine).requests
+    assert not engine.has_pending_push_work()
+    engine.request_finished(warm.request_id)
+    engine.on_new_request(request("new", 1))
+    assert list(dispatch(engine).requests) == ["partial", "new"]
+    store.finish_load.assert_called_once()
+
+
+def test_capacity_retry_bounded_backlog_rotates_without_another_release():
+    from ucm.integration.vllm.v2.early_prefetch import _MAX_RETRIES_PER_STEP
+
+    engine = scheduler()
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = lambda keys: keys if keys[0] == b"x:0" else ()
+    engine.on_new_request(request("x", 1))
+    for index in range(_MAX_RETRIES_PER_STEP + 1):
+        engine.on_new_request(request(str(index)))
+    engine.prepare_waiting()
+    engine.request_finished("x")
+    store.prepare_prefetch.reset_mock()
+    assert not dispatch(engine).requests
+    assert store.prepare_prefetch.call_count == _MAX_RETRIES_PER_STEP
+    assert not dispatch(engine).requests
+    assert not dispatch(engine).requests
+    assert store.prepare_prefetch.call_count == _MAX_RETRIES_PER_STEP + 1
+    assert not engine.has_pending_push_work()
+
+
+def test_capacity_retry_recheck_denied_until_demand_window_closes():
+    engine, req = _resident_request(capacity=1)
+    engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = [(), (b"b",)]
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert not dispatch(engine).requests
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
+
+    job = engine._track_prepared_job(
+        engine._allocate_job_id(), JobOperation.LOAD, None, (b"a",)
+    )
+    complete(engine, job, success=False)
+    engine._lookup_hit_tokens.return_value = (256, (b"b",))
+    assert list(dispatch(engine).requests) == ["warm"]
+    assert store.prepare_prefetch.call_count == 2

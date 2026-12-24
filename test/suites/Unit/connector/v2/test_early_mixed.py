@@ -272,3 +272,26 @@ def test_hbm_only_supplement_still_needs_a_complete_prefill(used, expected):
     engine.end_step()
     engine.request_finished("a")
     assert not engine._pending_jobs
+
+
+def test_capacity_retry_mixed_withdraw_reopens_opportunity():
+    engine = make_engine()
+    first = candidate(engine)
+    other = candidate(engine, "b")
+    calls = 0
+
+    def prepare(keys):
+        nonlocal calls
+        calls += 1
+        return () if calls == 2 else keys
+
+    engine._store_scheduler.prepare_prefetch.side_effect = prepare
+    begin(engine)
+    assert engine.is_candidate(first)
+    assert not engine.is_candidate(other)
+    engine.get_num_new_matched_tokens(first, 0)
+    assert engine._reservations
+    engine.end_step()
+    assert list(engine.build_connector_meta(output()).requests) == ["a", "b"]
+    assert engine.is_candidate(other)
+    engine._store_scheduler.finish_load.assert_called_once()

@@ -169,7 +169,7 @@ def test_mixed_demand_joins_once_and_completion_is_independent(load_first):
         assert ("a" in engine._request_states) == (not last)
         assert engine._protected_count == (0 if last else 4)
         assert bool(engine._load_credits) == (not last and not load_first)
-        assert bool(engine._window_keys((b"new",), prefetch=True)) == bool(last)
+        assert bool(next(engine._prefetch_windows((b"new",)), ())) == bool(last)
     store.finish_load.assert_called_once_with(job.ucm_keys, True)
     store.finish_prefetch.assert_called_once_with(metadata.prefetch_job.ucm_keys, True)
 
@@ -305,3 +305,44 @@ def test_capacity_retry_mixed_withdraw_reopens_opportunity():
     assert list(engine.build_connector_meta(output()).requests) == ["a", "b"]
     assert engine.is_candidate(other)
     engine._store_scheduler.finish_load.assert_called_once()
+
+
+def test_mixed_backfill_keeps_both_grants_until_demand_closes():
+    from ucm.integration.vllm.v2.protocol import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+
+    engine = make_engine()
+    engine._cache_windows = True
+    engine._prefetch_budget = 2
+    store = engine._store_scheduler
+    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    req = candidate(engine)
+    begin(engine)
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    engine.update_state_after_alloc(req, 256)
+    req.num_computed_tokens = 256
+    meta = pickle.loads(pickle.dumps(engine.build_connector_meta(output(a=64))))
+    engine.end_step()
+    entry = meta.requests["a"]
+    first, second = entry.prefetch_job.parts
+    load = entry.load_plans[0].prepared_job
+    assert len(load.ucm_keys) == 4
+    assert len(first.ucm_keys) == len(second.ucm_keys) == 1
+    assert set(engine._load_credits[load.job_id]) == set(first.ucm_keys + second.ucm_keys)
+    engine.request_finished("a")
+    for job in (second, first, load):
+        assert engine._protected_count == 2
+        engine.update_connector_output(
+            NS(
+                kv_connector_worker_meta=UCMWorkerMetadata(
+                    job_results={JobResult(job.job_id, ParallelRank(), True)}
+                )
+            )
+        )
+    assert not engine._protected_count
+    assert not engine._request_states
+    assert not engine._prefetch_parts
+    assert [c.args for c in store.finish_prefetch.call_args_list] == [
+        (second.ucm_keys, True), (first.ucm_keys, True)
+    ]
+    store.finish_load.assert_called_once_with(load.ucm_keys, True)

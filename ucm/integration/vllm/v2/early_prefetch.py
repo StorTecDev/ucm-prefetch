@@ -6,8 +6,9 @@ import logging
 import math
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from ucm.logger import init_logger
@@ -16,7 +17,7 @@ from .connector_scheduler import JobOperation, RequestState, UCMConnectorSchedul
 from .dispatch_planner import _build_shard_plans
 from .early_lookup import PrefixObserver, scoring_keys
 from .kv_cache_spec import RestorePolicy
-from .store_client import StoreIOError, log_store_failure
+from .store_client import PreparedJob, StoreIOError, log_store_failure
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
 
     from .protocol import UCMConnectorMetadata, UCMDispatchPlan
     from .runtime import UCMRuntimeContext, UCMStorageHandshake
-    from .store_client import PreparedJob
 
 
 logger = init_logger(__name__)
@@ -53,6 +53,13 @@ class _Offer:
 class _CapacityWaiter:
     generation: int
     preemptions: int
+
+
+@dataclass(frozen=True)
+class PrefetchGroup(PreparedJob):
+    """One request's metadata slot carrying independently paired V2 jobs."""
+
+    parts: tuple[PreparedJob, ...]
 
 
 class EarlyConnectorScheduler(UCMConnectorScheduler):
@@ -87,6 +94,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._load_credits: dict[int, tuple[bytes, ...]] = {}
         self._protection_counts: Counter[bytes] = Counter()
         self._reserved_prefetch: set[bytes] = set()
+        self._prefetch_parts: dict[str, dict[int, PreparedJob]] = {}
         self._observer: PrefixObserver | None = None
         self._ranked_offers = 0
         self._partial_offers = 0
@@ -130,12 +138,29 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _protected_count(self) -> int:
         return len(self._protection_counts)
 
-    def _window_keys(
-        self, keys: tuple[bytes, ...], *, prefetch: bool = False
-    ) -> tuple[bytes, ...]:
-        """Select unique keys within the shared early budget."""
+    def _prefetch_windows(self, keys: tuple[bytes, ...]) -> Iterator[tuple[bytes, ...]]:
+        """Yield fresh candidates after charging each preceding Store grant."""
+        if not self._cache_windows:
+            yield keys
+            return
+        if self._protected_count >= self._prefetch_budget:
+            return
+
+        # A demand fill may be invisible to early. An empty native grant can
+        # mean that every offered key is present, even with free slots left.
+        fresh = (k for k in dict.fromkeys(keys) if k not in self._protection_counts)
+        while (room := self._prefetch_budget - self._protected_count) > 0:
+            batch = tuple(islice(fresh, room))
+            if not batch:
+                return
+            yield batch
+            if len(batch) < room:
+                return
+
+    def _window_keys(self, keys: tuple[bytes, ...]) -> tuple[bytes, ...]:
+        """Select resident keys within the early pin and joint limits."""
         limit = self._prefetch_budget
-        if not prefetch and self._early_pin_ceiling is not None:
+        if self._early_pin_ceiling is not None:
             limit = min(limit, self._early_pin_ceiling)
 
         room = max(0, limit - self._protected_count)
@@ -145,8 +170,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 continue
             if block in self._protection_counts:
                 # A second reader needs its own reference even at a full budget.
-                if not prefetch:
-                    selected.append(block)
+                selected.append(block)
             elif room > 0:
                 selected.append(block)
                 room -= 1
@@ -262,6 +286,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if self._protected_count < before:
                 self._capacity_generation += 1
 
+    def _prefetch_keys(self, key: str, job_id: int) -> tuple[bytes, ...]:
+        parts = self._prefetch_parts.get(key)
+        if parts is None:
+            return self._pending_jobs[job_id].prepared_job.ucm_keys
+        return tuple(k for job in parts.values() for k in job.ucm_keys)
+
     def _handoff_load_credit(
         self, key: str, job: PreparedJob, *, prefetch_id: int | None = None
     ) -> None:
@@ -269,7 +299,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         held = self._resident_windows.get(key, ())
         producer = ()
         if prefetch_id is not None and self._cache_windows:
-            producer = self._pending_jobs[prefetch_id].prepared_job.ucm_keys
+            producer = self._prefetch_keys(key, prefetch_id)
         if held or producer:
             # HBM can remove part of the prefix, and demand can add a suffix.
             # Take the overlap before closing the old window to avoid a gap.
@@ -423,11 +453,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 for job in completed:
                     if job.prepared_job.job_id not in self._pending_jobs:
                         self._forget_prefetch(job.prepared_job.ucm_keys)
+                        self._retire_part(job.request_id, job.prepared_job.job_id)
                 self._capacity_generation += 1
         for job in completed:
             key = job.request_id
             state = self._request_states.get(key)
-            if job.failed:
+            if job.failed or (state is not None and state.prefetch_failed):
                 self._stop_waiting(key)
                 self._release_resident(key)
                 continue
@@ -442,6 +473,19 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 and not state.request.skip_reading_external_kv
             ):
                 self._pin_confirmed(key, entered, job.prepared_job.ucm_keys)
+
+    def _retire_part(self, key: str, job_id: int) -> None:
+        parts = self._prefetch_parts.get(key)
+        if parts is None:
+            return
+        del parts[job_id]
+        if not parts:
+            del self._prefetch_parts[key]
+        # V2 may close several jobs in one callback. Derive the marker from
+        # the survivors even for the last part, or demand can wait forever.
+        state = self._request_states.get(key)
+        if state is not None:
+            state.prefetch_job_id = next(iter(parts), None)
 
     def _forget_prefetch(self, keys: tuple[bytes, ...]) -> None:
         if self._cache_windows:
@@ -545,49 +589,55 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     ) -> bool:
         if not self.context.use_prefetch:
             return False
-        if self._cache_windows:
-            prefetch_keys = self._window_keys(prefetch_keys, prefetch=True)
-            if not prefetch_keys:
-                if self._retry_enabled and self._prefetch_budget and entered is not None:
-                    self._defer(request_id, entered)
-                return False
-        try:
-            accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
-        except Exception as exc:
-            log_store_failure(
-                logger,
-                exc,
-                "UCM PreparePrefetch failed for request %s; using demand load",
-                request_id,
-                client=self._store_scheduler,
-                level=logging.WARNING,
+        jobs = []
+        for candidates in self._prefetch_windows(prefetch_keys):
+            try:
+                accepted = self._store_scheduler.prepare_prefetch(candidates)
+            except Exception as exc:
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM PreparePrefetch failed for request %s after %d grants",
+                    request_id,
+                    len(jobs),
+                    client=self._store_scheduler,
+                    level=logging.WARNING,
+                )
+                # Keep earlier grants paired. An error without a grant falls
+                # back to demand and must not be treated as capacity pressure.
+                if not jobs:
+                    return False
+                break
+            if not accepted:
+                continue
+            if self._cache_windows:
+                self._reserved_prefetch.update(accepted)
+                self._protection_counts.update(accepted)
+            job = self._track_prepared_job(
+                self._allocate_job_id(), JobOperation.PREFETCH, request_id, accepted
             )
+            jobs.append(job)
+
+        if not jobs:
+            if self._retry_enabled and entered is not None:
+                self._defer(request_id, entered)
             return False
-        if not accepted_keys:
-            # A direct one-shot probe has no waiting-queue age to restore.
-            if not self._retry_enabled or entered is None:
-                return False
-            self._defer(request_id, entered)
-            return False
-        if self._cache_windows:
-            self._reserved_prefetch.update(accepted_keys)
-            self._protection_counts.update(accepted_keys)
-        job_id = self._allocate_job_id()
-        self._track_prepared_job(
-            job_id, JobOperation.PREFETCH, request_id, accepted_keys
-        )
-        self._request_states[request_id].prefetch_job_id = job_id
+
+        self._request_states[request_id].prefetch_job_id = jobs[0].job_id
+        if len(jobs) > 1:
+            self._prefetch_parts[request_id] = {job.job_id: job for job in jobs}
         if entered is not None:
             # A stale L1 hit can also start a partial grant at demand time.
             self._continuations.setdefault(request_id, entered)
-        logger.info(
-            "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
-            "external_hit_tokens=%d",
-            request_id,
-            job_id,
-            len(accepted_keys),
-            external_hit_tokens,
-        )
+        for job in jobs:
+            logger.info(
+                "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
+                "external_hit_tokens=%d",
+                request_id,
+                job.job_id,
+                len(job.ucm_keys),
+                external_hit_tokens,
+            )
         # Partial acceptance only proves which keys are in flight. The end
         # of the matched prefix can lie beyond the last accepted key.
         state = self._request_states[request_id]
@@ -682,14 +732,26 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # Retry after normal scheduling so quota recovery cannot turn this
         # step's demand hit into a wait for speculative IO.
         self.prepare_waiting(retry_capacity=bool(self._capacity_waiters))
-        order = tuple(
+        order = dict.fromkeys(
             job.request_id for job in self._undispatched_prefetch_jobs.values()
         )
         metadata = super().build_connector_meta(scheduler_output)
         # vLLM's scheduled IDs are a set. A mixed request already present in
         # metadata must not accidentally acquire that set's dispatch order.
         if order:
-            jobs = {key: metadata.requests.pop(key) for key in order}
+            jobs = {}
+            for key in order:
+                request = metadata.requests.pop(key)
+                parts = self._prefetch_parts.get(key)
+                if parts is not None:
+                    # The base connector has one metadata slot per request.
+                    # Only bundle for transport, never merge native windows.
+                    first = next(iter(parts))
+                    group = PrefetchGroup(
+                        first, self._prefetch_keys(key, first), tuple(parts.values())
+                    )
+                    request = replace(request, prefetch_job=group)
+                jobs[key] = request
             # Worker submission follows insertion order. Start async prefetch
             # before unrelated first-layer DMA setup, without moving Store
             # calls off the scheduler or worker thread that owns them.
@@ -711,16 +773,18 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._prefetch_ends.pop(str(request_id), None)
         self._stop_waiting(str(request_id))
         state = self._request_states.get(str(request_id))
-        unsent = self._undispatched_prefetch_jobs.get(
-            state.prefetch_job_id if state is not None else None
-        )
-        pending = len(self._pending_jobs)
-        super().request_finished(request_id)
-        if unsent is not None:
-            self._forget_prefetch(unsent.prepared_job.ucm_keys)
-        if len(self._pending_jobs) < pending:
-            # Cancellation before dispatch has no worker completion callback.
-            self._capacity_generation += 1
+        if state is None or state.prefetch_job_id not in self._undispatched_prefetch_jobs:
+            super().request_finished(request_id)
+            return
+        # Before dispatch each V2 cancellation closes one Prepare. Sent
+        # windows must instead stay on the all-rank completion path.
+        while state.prefetch_job_id in self._undispatched_prefetch_jobs:
+            job_id = state.prefetch_job_id
+            job = self._undispatched_prefetch_jobs[job_id]
+            super().request_finished(request_id)
+            self._forget_prefetch(job.prepared_job.ucm_keys)
+            self._retire_part(str(request_id), job_id)
+        self._capacity_generation += 1
 
     def shutdown(self) -> None:
         self._capacity_waiters.clear()

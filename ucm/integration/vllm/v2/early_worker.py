@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from ucm.logger import init_logger
 
 from .connector_worker import UCMConnectorWorker
+from .early_prefetch import PrefetchGroup
 from .mixed import MixedRequestMetadata
 from .protocol import RequestMetadata, UCMConnectorMetadata, UCMDispatchPlan
-from .store_client import StoreIOError, log_store_failure
+from .store_client import PreparedJob, StoreIOError, log_store_failure
 
 logger = init_logger(__name__)
 
@@ -25,7 +26,18 @@ class _LayerWindow:
         return self.layers[self.index]
 
 
-class EarlyConnectorWorker(UCMConnectorWorker):
+class EarlyPrefetchWorker(UCMConnectorWorker):
+    """Keep each backfilled V2 grant on its own native completion path."""
+
+    def _execute_prefetch(self, prefetch_job: PreparedJob) -> None:
+        if isinstance(prefetch_job, PrefetchGroup):
+            for part in prefetch_job.parts:
+                super()._execute_prefetch(part)
+        else:
+            super()._execute_prefetch(prefetch_job)
+
+
+class EarlyConnectorWorker(EarlyPrefetchWorker):
     """Overlap the next layer's loads with computation of the current layer."""
 
     _window: _LayerWindow | None = None

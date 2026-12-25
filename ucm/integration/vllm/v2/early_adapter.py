@@ -12,7 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
 from .early_prefetch import EarlyConnectorScheduler
-from .early_worker import EarlyConnectorWorker, MixedConnectorWorker
+from .early_worker import EarlyConnectorWorker, EarlyPrefetchWorker, MixedConnectorWorker
 from .kv_cache_spec import RestorePolicy
 from .mixed import MixedConnectorScheduler
 from .runtime import UCMRuntimeContext
@@ -54,7 +54,7 @@ def _select_components(
             raise ValueError("Mixed scheduling requires layerwise FA and fail policy")
         return MixedConnectorScheduler, MixedConnectorWorker
     return EarlyConnectorScheduler, (
-        EarlyConnectorWorker if layer_window else UCMConnectorWorker
+        EarlyConnectorWorker if layer_window else EarlyPrefetchWorker
     )
 
 

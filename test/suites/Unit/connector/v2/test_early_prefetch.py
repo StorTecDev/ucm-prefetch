@@ -267,6 +267,7 @@ def test_load_credit_preserves_frozen_waiters_until_last_rank():
 
 def test_shared_load_credit_survives_failed_and_cancelled_reader():
     engine, req = _resident_request(ranks=2, capacity=2)
+    engine._cache_windows = True
     keys = engine._resident_windows[req.request_id]
     hashes = engine._request_states[req.request_id].chunk_hashes
     engine._chunk_hasher = lambda _: hashes
@@ -281,11 +282,11 @@ def test_shared_load_credit_survives_failed_and_cancelled_reader():
     complete(engine, second, 0)
     engine._store_scheduler.finish_load.assert_called_once_with(keys, False)
     assert list(engine._load_credits) == [first.job_id]
-    assert not engine._window_keys((b"new",), prefetch=True)
+    assert not next(engine._prefetch_windows((b"new",)), ())
     complete(engine, first, 0)
     complete(engine, first, 1)
     assert not engine._protected_count
-    assert engine._window_keys((b"new",), prefetch=True) == (b"new",)
+    assert next(engine._prefetch_windows((b"new",)), ()) == (b"new",)
 
 
 def test_load_credit_retained_if_store_finish_raises():
@@ -512,7 +513,7 @@ def test_joint_limit_uses_native_aligned_slots(
     assert engine._prefetch_budget == budget
     assert engine._retry_enabled == (ratio > 0)
     keys = tuple(i.to_bytes(4, "big") for i in range(19576))
-    assert engine._window_keys(keys, prefetch=True) == keys[:budget]
+    assert next(engine._prefetch_windows(keys), ()) == keys[:budget]
     assert engine._window_keys(keys) == keys[:pin_limit]
 
 
@@ -992,11 +993,14 @@ def test_joint_budget_tracks_only_native_grants_through_all_receipts():
     engine._prefetch_budget = 3
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
-    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    store.prepare_prefetch.side_effect = [(b"first:0",), ()]
     req = request("first", 4)
     engine.on_new_request(req)
     job = dispatch(engine).requests["first"].prefetch_job
-    store.prepare_prefetch.assert_called_once_with((b"first:0", b"first:1", b"first:2"))
+    assert [c.args[0] for c in store.prepare_prefetch.call_args_list] == [
+        (b"first:0", b"first:1", b"first:2"),
+        (b"first:3",),
+    ]
     assert engine._reserved_prefetch == {b"first:0"}
 
     store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
@@ -1094,7 +1098,13 @@ def test_resumed_order_survives_fresh_short_offer_and_backfill():
     engine._prefetch_budget = 3
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
-    store.prepare_prefetch.side_effect = [(), (b"b:0",), (b"a:0",), (b"c:0",)]
+
+    def grant(keys):
+        if keys[0].startswith(b"a:"):
+            return (b"a:0",) if b"a:0" in keys and engine._retry_attempts else ()
+        return keys
+
+    store.prepare_prefetch.side_effect = grant
     engine.on_new_request(request("a", 6))
     engine.prepare_waiting()
     assert list(engine._capacity_waiters) == ["a"]
@@ -1263,9 +1273,9 @@ def test_joint_room_counts_unique_pins_and_active_grants_once():
     engine._refresh_attempt(engine._request_states["active"])
     assert engine._prepare_prefetch("active", (b"inflight",), 128)
     offered = (b"shared", b"inflight", b"one", b"two", b"one", b"three")
-    assert engine._window_keys(offered, prefetch=True) == (b"one", b"two")
+    assert next(engine._prefetch_windows(offered), ()) == (b"one", b"two")
     engine.request_finished("active")
-    assert engine._window_keys(offered, prefetch=True) == (b"inflight", b"one", b"two")
+    assert next(engine._prefetch_windows(offered), ()) == (b"inflight", b"one", b"two")
     engine._release_resident("first")
     engine._release_resident("second")
     assert not engine._reserved_prefetch
@@ -1288,7 +1298,7 @@ def test_only_store_restricts_new_prefetch_to_live_headroom():
         assert pins.isdisjoint(grants)
         free = max(0, engine._prefetch_budget - len(pins | grants))
         unrelated = tuple(bytes([i]) for i in range(6))
-        assert engine._window_keys(unrelated, prefetch=True) == unrelated[:free]
+        assert next(engine._prefetch_windows(unrelated), ()) == unrelated[:free]
 
     check_room()
     req = request("reader", 3)
@@ -1314,3 +1324,200 @@ def test_only_store_restricts_new_prefetch_to_live_headroom():
     check_room()
     engine._release_resident("second")
     check_room()
+
+
+def _fragmented_prefetch():
+    engine = scheduler(ranks=2)
+    engine._cache_windows = True
+    engine._prefetch_budget = 3
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    store.prepare_prefetch.side_effect = lambda keys: tuple(k for k in keys if k != b"r:0")
+    req = request("r", 6)
+    engine.on_new_request(req)
+    return engine, req
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_backfill_waits_for_all_grants_and_ranks(first):
+    import pickle
+
+    engine, req = _fragmented_prefetch()
+    store = engine._store_scheduler
+    entry = dispatch(engine).requests["r"]
+    group = pickle.loads(pickle.dumps(entry.prefetch_job))
+    assert group.ucm_keys == (b"r:1", b"r:2", b"r:3")
+    assert [c.args[0] for c in store.prepare_prefetch.call_args_list] == [
+        (b"r:0", b"r:1", b"r:2"),
+        (b"r:3",),
+    ]
+    assert engine._protected_count == 3
+    assert len(engine._pending_jobs) == 2
+    head, tail = group.parts[first], group.parts[1 - first]
+    assert head.job_id != tail.job_id
+    age = engine._continuations["r"]
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    complete(engine, head, 0)
+    complete(engine, head, 0)
+    complete(engine, tail, 1)
+    store.finish_prefetch.assert_not_called()
+    complete(engine, head, 1)
+    store.finish_prefetch.assert_called_once_with(head.ucm_keys, True)
+    assert engine._request_states["r"].prefetch_job_id == tail.job_id
+    assert engine._continuations["r"] == age
+    assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert not dispatch(engine).requests
+    assert engine._protected_count == 3
+    complete(engine, tail, 0)
+    assert [c.args for c in store.finish_prefetch.call_args_list] == [
+        (head.ucm_keys, True), (tail.ucm_keys, True)
+    ]
+    assert set(engine._resident_windows["r"]) == set(group.ucm_keys)
+    assert not engine._prefetch_parts
+    assert not engine._pending_jobs
+    engine.request_finished("r")
+    assert not engine._protected_count
+
+
+@pytest.mark.parametrize("mode", ["unsent", "sent", "failed"])
+def test_backfill_cancel_or_fail_closes_each_grant_once(mode):
+    engine, req = _fragmented_prefetch()
+    store = engine._store_scheduler
+    engine.prepare_waiting()
+    jobs = tuple(engine._prefetch_parts["r"].values())
+    if mode != "unsent":
+        dispatch(engine)
+    if mode != "failed":
+        engine.request_finished("r")
+    if mode != "unsent":
+        store.finish_prefetch.assert_not_called()
+        complete(engine, jobs[0], 0, success=False)
+        complete(engine, jobs[0], 1)
+        assert engine._request_states["r"].prefetch_job_id == jobs[1].job_id
+        assert engine._protected_count == 1
+        complete(engine, jobs[1], 1)
+        complete(engine, jobs[1], 0)
+    assert [c.args for c in store.finish_prefetch.call_args_list] == [
+        (jobs[0].ucm_keys, False),
+        (jobs[1].ucm_keys, mode != "unsent"),
+    ]
+    if mode == "failed":
+        assert engine._request_states["r"].prefetch_failed
+        assert engine.get_num_new_matched_tokens(req, 0) == (0, False)
+        engine.request_finished("r")
+    assert not engine._pending_jobs
+    assert not engine._undispatched_prefetch_jobs
+    assert not engine._prefetch_parts
+    assert not engine._request_states
+    assert not engine._protected_count
+
+
+def test_backfill_skips_duplicates_and_protected_keys_until_exhaustion():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._prefetch_budget = 2
+    store = engine._store_scheduler
+    engine._pin_ready("other", (b"held",))
+    req = request("r")
+    engine.on_new_request(req)
+    engine._lookup_hit_tokens = lambda *_: (
+        256, (b"held", b"a", b"a", b"b", b"a", b"c", b"d")
+    )
+    store.lookup_on_prefix.return_value = (0, True)
+    store.prepare_prefetch.side_effect = [(), (), (b"c",)]
+    job = dispatch(engine).requests["r"].prefetch_job
+    assert [c.args[0] for c in store.prepare_prefetch.call_args_list] == [
+        (b"a",), (b"b",), (b"c",)
+    ]
+    assert job.ucm_keys == (b"c",)
+    assert engine._protected_count == 2
+    assert not engine._capacity_waiters
+    complete(engine, job, success=False)
+    engine._release_resident("other")
+    assert not engine._protected_count
+
+
+def test_backfill_late_error_keeps_granted_window_on_receipt_path():
+    engine, _ = _fragmented_prefetch()
+    store = engine._store_scheduler
+    store._proxy.UcmError = ValueError
+    store.prepare_prefetch.side_effect = [(b"r:1",), RuntimeError("unavailable")]
+    job = dispatch(engine).requests["r"].prefetch_job
+    assert job.ucm_keys == (b"r:1",)
+    assert not engine._capacity_waiters
+    engine.request_finished("r")
+    complete(engine, job, 0)
+    assert engine._protected_count == 1
+    complete(engine, job, 1)
+    store.finish_prefetch.assert_called_once_with(job.ucm_keys, True)
+    assert not engine._protected_count
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_backfill_all_parts_close_in_one_report(failed):
+    from ucm.integration.vllm.v2.protocol import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+
+    engine, req = _fragmented_prefetch()
+    store = engine._store_scheduler
+    group = dispatch(engine).requests["r"].prefetch_job
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    results = {
+        JobResult(job.job_id, ParallelRank(pcp_rank=rank), not (failed and idx == rank == 0))
+        for idx, job in enumerate(group.parts)
+        for rank in range(2)
+    }
+    output = NS(kv_connector_worker_meta=UCMWorkerMetadata(job_results=results))
+    engine.update_connector_output(output)
+    engine.update_connector_output(output)
+    assert not engine._prefetch_parts
+    assert not engine._pending_jobs
+    assert engine._request_states["r"].prefetch_job_id is None
+    assert engine._request_states["r"].prefetch_failed is failed
+    assert engine._protected_count == (0 if failed else 3)
+    assert store.finish_prefetch.call_count == 2
+    assert engine.get_num_new_matched_tokens(req, 0) == (0 if failed else 768, False)
+    engine.request_finished("r")
+    assert not engine._protected_count
+
+
+def test_backfill_matches_unique_native_headroom_with_shared_credit():
+    engine = scheduler()
+    engine._cache_windows = True
+    store = engine._store_scheduler
+    engine._pin_ready("shared", (b"held",))
+    keys = (b"a", b"b", b"c", b"d")
+    offered = (b"held", b"a", b"a", b"b", b"c", b"a", b"d")
+    for mask in range(16):
+        eligible = [key for i, key in enumerate(keys) if not mask & (1 << i)]
+        for room in range(4):
+            engine._prefetch_budget = room + 1
+            for spare in range(4):
+                visited = []
+                admitted = []
+
+                def grant(batch):
+                    assert 0 < len(batch) <= room - len(admitted)
+                    visited.extend(batch)
+                    available = [key for key in batch if key in eligible]
+                    accepted = available[: spare - len(admitted)]
+                    admitted.extend(accepted)
+                    return tuple(accepted)
+
+                store.prepare_prefetch.side_effect = grant
+                engine.on_new_request(request("req", 4))
+                expected = eligible[: min(room, spare)]
+                assert engine._prepare_prefetch("req", offered, 512) == bool(expected)
+                assert admitted == expected
+                assert tuple(visited) == keys[: len(visited)]
+                if len(admitted) < room:
+                    assert tuple(visited) == keys
+                assert engine._protected_count == len(expected) + 1
+                assert engine._protected_count <= engine._prefetch_budget
+                engine.request_finished("req")
+                assert engine._protected_count == 1
+                assert not engine._pending_jobs
+                assert not engine._prefetch_parts
+                assert not engine._reserved_prefetch
+    engine._release_resident("shared")
+    assert not engine._protected_count

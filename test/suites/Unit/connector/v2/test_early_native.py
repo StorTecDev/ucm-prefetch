@@ -242,6 +242,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.early_adapter import _select_components
     from ucm.integration.vllm.v2.early_worker import (
         EarlyConnectorWorker,
+        EarlyPrefetchWorker,
         MixedConnectorWorker,
     )
     from ucm.integration.vllm.v2.mixed import MixedRequestMetadata
@@ -296,6 +297,8 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert worker_cls is MixedConnectorWorker
     elif mode == "early" or retry_capacity:
         assert worker_cls is EarlyConnectorWorker
+    elif mode == "bulk":
+        assert worker_cls is EarlyPrefetchWorker
     else:
         assert worker_cls is UCMConnectorWorker
     worker = worker_cls(
@@ -337,9 +340,9 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             demand = scheduler.schedule()
             assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
             assert engine._protected_count == 1
-            assert not engine._window_keys((b"extra",), prefetch=True)
+            assert not next(engine._prefetch_windows((b"extra",)), ())
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
-            assert engine._window_keys((b"extra",), prefetch=True) == (b"extra",)
+            assert next(engine._prefetch_windows((b"extra",)), ()) == (b"extra",)
             assert not engine._load_credits
             plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
             _verify_layers(worker, plan, keys, size, source)
@@ -411,7 +414,7 @@ def test_native_prefetch_leaves_demand_slots_at_full_ratio(tmp_path):
         engine.set_xfer_handshake_metadata({0: handshake})
         store = engine._store_scheduler
         keys = tuple(i.to_bytes(16, "big") for i in range(1, 10))
-        offered = engine._window_keys(keys, prefetch=True)
+        offered = next(engine._prefetch_windows(keys), ())
         assert offered == keys[:8]
         assert engine._window_keys(keys) == keys[:6]
 
@@ -431,4 +434,76 @@ def test_native_prefetch_leaves_demand_slots_at_full_ratio(tmp_path):
             store.finish_load(keys[8:], False)
     finally:
         worker.close()
+        scheduler.connector.shutdown()
+
+
+@pytest.mark.parametrize(("budget", "layerwise"), [(1, True), (2, True), (2, False)])
+def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwise):
+    import torch
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.request import Request
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    from ucm.integration.vllm.v2.early_adapter import _select_components
+    from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
+
+    scheduler = _make_scheduler(tmp_path, mixed=False, prefetch=True, layerwise=layerwise)
+    engine = scheduler.connector.connector_scheduler
+    ctx = scheduler.connector.context
+    layout = scheduler.kv_cache_config
+    group = layout.kv_cache_groups[0]
+    size = 2 * group.kv_cache_spec.page_size_bytes
+    cfg = ctx.launch_config.get("store_config", ctx.launch_config)
+    cfg["cache_prefetch_window_ratio"] = budget * size / (1 << 30)
+    init_none_hash(sha256)
+    params = SamplingParams(max_tokens=1)
+    params.update_from_generation_config({}, 2)
+    req = Request(
+        request_id="reader",
+        prompt_token_ids=[9] * (16 * (budget + 1) + 1),
+        sampling_params=params,
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    keys = make_ucm_chunk_ids(engine._chunk_hasher(req)[: budget + 1], group_id=0)
+    _seed_lower_tier(ctx, keys, size)
+    tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
+    _, worker_cls = _select_components(ctx, None, "fail")
+    worker = worker_cls(
+        replace(ctx, rank=ParallelRank(), role=KVConnectorRole.WORKER, worker_rank=0),
+        layout,
+        num_hidden_layers=2,
+    )
+    try:
+        worker.register_kv_caches(tensors)
+        engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
+        assert engine._prefetch_budget == budget
+        store = engine._store_scheduler
+        # Demand leaves the first slot present but unpublished. The early
+        # ledger cannot infer this producer from the lower-tier lookup.
+        store.prepare_load(keys[:1])
+        try:
+            assert store.lookup_on_prefix(keys) == (budget, True)
+            engine.on_new_request(req)
+            empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
+            meta = engine.build_connector_meta(empty)
+            entry = meta.requests.get("reader")
+            job = entry.prefetch_job if entry else None
+            _complete_step(worker, engine, group, meta)
+            assert (job.ucm_keys if job else ()) == keys[1:]
+            assert engine._request_states["reader"].prefetch_job_id is None
+            assert engine._protected_count == budget
+            engine.request_finished("reader")
+            assert not engine._protected_count
+            assert not engine._pending_jobs
+            assert store.lookup_on_prefix(keys[1:]) == (budget - 1, False)
+            assert store.lookup_on_prefix(keys[:1]) == (0, True)
+        finally:
+            store.finish_load(keys[:1], False)
+    finally:
+        worker.shutdown()
         scheduler.connector.shutdown()

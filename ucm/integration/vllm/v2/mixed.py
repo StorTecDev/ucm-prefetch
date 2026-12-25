@@ -97,6 +97,7 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
             or state.finished
             or state.num_preemptions != request.num_preemptions
             or state.num_tokens != request.num_tokens
+            or state.prefetch_failed
             or state.prefetch_job_id is None
             or getattr(request, "resumable", False)
             or getattr(request, "prefix_cache_hit_limit", None) is not None
@@ -104,6 +105,10 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
             or request.has_encoder_inputs
             or request.num_computed_tokens
         ):
+            return False
+        # A failed non-leading grant may still be draining its other ranks.
+        parts = self._prefetch_parts.get(str(request.request_id))
+        if parts and any(self._pending_jobs[part].failed for part in parts):
             return False
         job = self._pending_jobs.get(state.prefetch_job_id)
         return (
@@ -144,8 +149,8 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
             self.shards_by_group,
         )
         keys = tuple(k for shard in shards for k in shard.ucm_keys)
-        pending = self._pending_jobs[state.prefetch_job_id]
-        if not keys or set(pending.prepared_job.ucm_keys).isdisjoint(keys):
+        pending = self._prefetch_keys(key, state.prefetch_job_id)
+        if not keys or set(pending).isdisjoint(keys):
             return None, False
         try:
             self._store_scheduler.prepare_load(keys)

@@ -79,7 +79,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._resident_windows: dict[str, tuple[bytes, ...]] = {}
         self._prefetch_ends: dict[str, int] = {}
         self._cache_windows = False
-        self._resident_limit = 0
+        self._prefetch_budget = 0
+        self._early_pin_ceiling: int | None = None
         self._resident_holders: Counter[bytes] = Counter()
         # Only the Store can create a producer. Its accepted keys are unique
         # and disjoint from published pins until the final rank reports.
@@ -114,15 +115,14 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         alignment = 4096
         slot_bytes = ((block_size + alignment - 1) // alignment) * alignment
         slots = (int(cfg.get("cache_buffer_capacity_gb", 128)) << 30) // slot_bytes
-        # Early pins outlive FinishPrefetch. Charge them and outstanding grants
-        # to one window; reserving the prefetch budget again would shrink it
-        # as the configured ratio increases. V2 still grants physical slots.
         ratio = float(cfg.get("cache_prefetch_window_ratio", 0.25))
-        budget = math.ceil(slots * ratio)
-        self._retry_enabled = self.context.use_prefetch and budget > 0
+        self._prefetch_budget = math.ceil(slots * ratio)
+        self._retry_enabled = self.context.use_prefetch and self._prefetch_budget > 0
+
+        # PreparePrefetch already checks live headroom. Only early pins use
+        # PrepareLoad, which can take references without that check.
         exclusive = int(cfg.get("cache_load_exclusive_buffer_number", 1024))
-        reserve = min(exclusive, slots // 2)
-        self._resident_limit = min(budget, slots - reserve)
+        self._early_pin_ceiling = slots - min(exclusive, slots // 2)
 
     @property
     def _resident_count(self) -> int:
@@ -131,8 +131,16 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _window_keys(
         self, keys: tuple[bytes, ...], *, prefetch: bool = False
     ) -> tuple[bytes, ...]:
-        """Limit speculation by future pin cost, leaving physical grants to V2."""
-        room = self._resident_limit - self._resident_count - len(self._reserved_prefetch)
+        """Select unique keys within the shared early budget."""
+        limit = self._prefetch_budget
+        if not prefetch and self._early_pin_ceiling is not None:
+            limit = min(limit, self._early_pin_ceiling)
+
+        # Both transitions below exclude the opposite set. FinishPrefetch
+        # removes a grant before acquiring its pin, so the union size is O(1)
+        # even for per-key residency probes on large prefixes.
+        protected = self._resident_count + len(self._reserved_prefetch)
+        room = max(0, limit - protected)
         selected = []
         for block in dict.fromkeys(keys):
             if block in self._reserved_prefetch:
@@ -225,7 +233,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._resident_since[key] = entered
 
     def _protect_mixed_hits(self, offer: _Offer) -> None:
-        if not self._cache_windows or not self._resident_limit:
+        if not self._cache_windows or not self._prefetch_budget:
             return
         if offer.lower_keys is None:
             # Cache without the observer exposes one tier bit per lookup.
@@ -329,7 +337,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if state.num_preemptions != state.request.num_preemptions:
             self._release_resident(key)
         self._refresh_attempt(state)
-        observer = self._observer if rank or self._resident_limit else None
+        observer = self._observer if rank or self._prefetch_budget else None
         active = observer is not None and observer.begin()
         lower = None
         try:
@@ -341,7 +349,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if tokens:
                 self._resident_windows.setdefault(key, ())
                 self._resident_since[key] = entered
-                if self._resident_limit:
+                if self._prefetch_budget:
                     self._hold_resident(key, tokens)
             else:
                 self._release_resident(key)
@@ -387,7 +395,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 self._stop_waiting(key)
                 self._release_resident(key)
                 continue
-            if not self._cache_windows or not self._resident_limit:
+            if not self._cache_windows or not self._prefetch_budget:
                 continue
             entered = self._continuations.get(key, self._resident_since.get(key))
             if (
@@ -501,7 +509,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if self._cache_windows:
             prefetch_keys = self._window_keys(prefetch_keys, prefetch=True)
             if not prefetch_keys:
-                if self._retry_enabled and self._resident_limit and entered is not None:
+                if self._retry_enabled and self._prefetch_budget and entered is not None:
                     self._defer(request_id, entered)
                 return False
         try:

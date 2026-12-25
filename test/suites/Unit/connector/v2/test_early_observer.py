@@ -163,7 +163,7 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
         assert store.lookup_on_prefix(near + cold) == (5, False)
         # Another reader must not consume capacity or disturb the original
         # six native windows when it relinquishes its own references.
-        engine._resident_limit = 6
+        engine._prefetch_budget = 6
         engine._pin_confirmed("shared", 1.0, near)
         assert engine._resident_windows["shared"] == near
         assert engine._resident_count == 6

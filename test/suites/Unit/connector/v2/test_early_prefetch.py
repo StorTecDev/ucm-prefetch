@@ -171,7 +171,7 @@ def _resident_request(ranks=1, capacity=4):
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
     engine = scheduler(ranks)
-    engine._resident_limit = capacity
+    engine._prefetch_budget = capacity
     engine.groups_by_policy = {RestorePolicy.FA: (NS(group_id=0),)}
     engine.shards_by_group = {0: ((0, 0),)}
     engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
@@ -348,7 +348,7 @@ def test_resident_pin_failure_rechecks_without_leaking_or_spinning():
     store._proxy.UcmError = RuntimeError
     store.prepare_load.side_effect = StoreIOError("pin denied")
     store.prepare_prefetch.side_effect = lambda _: ()
-    engine._resident_limit = 4
+    engine._prefetch_budget = 4
     engine.on_new_request(req)
     engine.prepare_waiting()
     store.prepare_load.assert_called_once()
@@ -379,18 +379,20 @@ def test_reissued_prefetch_waits_for_all_ranks_on_failure():
 
 
 @pytest.mark.parametrize(
-    ("ratio", "exclusive", "expected"),
+    ("ratio", "exclusive", "budget", "pin_limit"),
     [
-        (0.0, 1024, 0),
-        (0.25, 1024, 4894),
-        (0.5, 1024, 9788),
-        (0.9, 1024, 17618),
-        (1.0, 1024, 18551),
-        (1.0, 0, 19575),
-        (1.0, 20000, 9788),
+        (0.0, 1024, 0, 0),
+        (0.25, 1024, 4894, 4894),
+        (0.5, 1024, 9788, 9788),
+        (0.9, 1024, 17618, 17618),
+        (1.0, 1024, 19575, 18551),
+        (1.0, 0, 19575, 19575),
+        (1.0, 20000, 19575, 9788),
     ],
 )
-def test_joint_limit_uses_native_aligned_slots(monkeypatch, ratio, exclusive, expected):
+def test_joint_limit_uses_native_aligned_slots(
+    monkeypatch, ratio, exclusive, budget, pin_limit
+):
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
@@ -407,8 +409,11 @@ def test_joint_limit_uses_native_aligned_slots(monkeypatch, ratio, exclusive, ex
         UCMConnectorScheduler, "set_xfer_handshake_metadata", lambda *_: None
     )
     engine.set_xfer_handshake_metadata({0: NS(cache_block_size=1_258_752)})
-    assert engine._resident_limit == expected
+    assert engine._prefetch_budget == budget
     assert engine._retry_enabled == (ratio > 0)
+    keys = tuple(i.to_bytes(4, "big") for i in range(19576))
+    assert engine._window_keys(keys, prefetch=True) == keys[:budget]
+    assert engine._window_keys(keys) == keys[:pin_limit]
 
 
 @pytest.mark.parametrize("last_ok", [True, False])
@@ -477,7 +482,7 @@ def test_priority_charges_unpublished_work_without_extra_lookups(observed):
 
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
     engine.on_new_request(request("existing", 2))
     active = dispatch(engine).requests["existing"].prefetch_job
@@ -705,7 +710,7 @@ def test_capacity_retry_recheck_denied_until_demand_window_closes():
 def test_mixed_hits_stay_pinned_through_refusal_retry_and_handoff():
     engine = scheduler(ranks=2)
     engine._cache_windows = True
-    engine._resident_limit = 3
+    engine._prefetch_budget = 3
     req = request("wait")
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = [(b"owner:0",), (), (b"wait:1",)]
@@ -740,7 +745,7 @@ def test_mixed_hits_stay_pinned_through_refusal_retry_and_handoff():
 def test_unpublished_shared_fill_cannot_be_pinned_or_released_as_ready():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
     engine.on_new_request(request("shared", 1))
@@ -754,7 +759,7 @@ def test_unpublished_shared_fill_cannot_be_pinned_or_released_as_ready():
 def test_partial_mixed_pin_returns_on_failed_prefetch():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     store = engine._store_scheduler
     store.lookup_on_prefix.side_effect = lambda keys: (0, keys != (b"r:0",))
     store.prepare_prefetch.side_effect = [(b"r:1",)]
@@ -880,7 +885,7 @@ def test_shared_mixed_confirmation_at_limit():
 def test_joint_budget_tracks_only_native_grants_through_all_receipts():
     engine = scheduler(ranks=2)
     engine._cache_windows = True
-    engine._resident_limit = 3
+    engine._prefetch_budget = 3
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
     store.prepare_prefetch.side_effect = lambda keys: keys[:1]
@@ -910,7 +915,7 @@ def test_joint_budget_tracks_only_native_grants_through_all_receipts():
 def test_joint_credit_outlives_sent_parent_until_terminal(reason):
     engine = scheduler(ranks=2)
     engine._cache_windows = True
-    engine._resident_limit = 1
+    engine._prefetch_budget = 1
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
     req = request("reader", 1)
@@ -941,7 +946,7 @@ def test_joint_credit_outlives_sent_parent_until_terminal(reason):
 def test_joint_budget_shares_published_pins_and_skips_pending_keys():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     store = engine._store_scheduler
     store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, b"busy" in keys)
     engine._pin_confirmed("first", 1.0, (b"a", b"busy"))
@@ -982,7 +987,7 @@ def test_resumed_turn_keeps_original_position_after_partial_denial():
 def test_resumed_order_survives_fresh_short_offer_and_backfill():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 3
+    engine._prefetch_budget = 3
     store = engine._store_scheduler
     store.lookup_on_prefix.return_value = (0, True)
     store.prepare_prefetch.side_effect = [(), (b"b:0",), (b"a:0",), (b"c:0",)]
@@ -1003,7 +1008,7 @@ def test_resumed_order_survives_fresh_short_offer_and_backfill():
 def test_demand_probe_after_partial_completion_does_not_rearm_prefetch(committed):
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     req = request("reader")
     engine.on_new_request(req)
     store = engine._store_scheduler
@@ -1042,7 +1047,7 @@ def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
 
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 394
+    engine._prefetch_budget = 394
     req = request("wide", 560)
     engine.on_new_request(req)
     engine._arrivals.clear()
@@ -1070,7 +1075,7 @@ def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
 def test_unrelated_inflight_turn_allows_new_arrival_to_use_spare_credit():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._prefetch_budget = 2
     engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
     engine.on_new_request(request("a", 1))
     a = dispatch(engine).requests["a"].prefetch_job
@@ -1088,7 +1093,7 @@ def test_unrelated_inflight_turn_allows_new_arrival_to_use_spare_credit():
 def test_probe_cannot_spend_credit_released_to_a_frozen_waiter():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 1
+    engine._prefetch_budget = 1
     engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
     engine.on_new_request(request("active", 1))
     engine.prepare_waiting()
@@ -1142,7 +1147,7 @@ def test_new_lower_suffix_obeys_frozen_order_without_blocking_demand():
 def test_joint_room_counts_unique_pins_and_active_grants_once():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 5
+    engine._prefetch_budget = 5
     store = engine._store_scheduler
     store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
     engine._pin_confirmed("first", 0.0, (b"shared", b"other"))
@@ -1159,3 +1164,47 @@ def test_joint_room_counts_unique_pins_and_active_grants_once():
     engine._release_resident("second")
     assert not engine._reserved_prefetch
     assert not engine._resident_holders
+
+
+def test_only_store_restricts_new_prefetch_to_live_headroom():
+    engine = scheduler(ranks=2)
+    engine._cache_windows = True
+    engine._prefetch_budget = 5
+    engine._early_pin_ceiling = 3
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    engine._pin_confirmed("first", 0.0, (b"a", b"shared"))
+    engine._pin_confirmed("second", 0.0, (b"shared",))
+
+    def check_room():
+        pins = set(engine._resident_holders)
+        grants = engine._reserved_prefetch
+        assert pins.isdisjoint(grants)
+        free = max(0, engine._prefetch_budget - len(pins | grants))
+        unrelated = tuple(bytes([i]) for i in range(6))
+        assert engine._window_keys(unrelated, prefetch=True) == unrelated[:free]
+
+    check_room()
+    req = request("reader", 3)
+    engine.on_new_request(req)
+    engine._lookup_hit_tokens = lambda *_: (384, (b"x", b"y", b"z"))
+    store.lookup_on_prefix.return_value = (0, True)
+    store.lookup_on_prefix.side_effect = None
+    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    job = dispatch(engine).requests["reader"].prefetch_job
+    store.prepare_prefetch.assert_called_once_with((b"x", b"y", b"z"))
+    assert engine._reserved_prefetch == {b"x"}
+    check_room()
+    assert not engine._window_keys((b"extra",))
+    complete(engine, job, rank=1)
+    check_room()
+    store.lookup_on_prefix.return_value = (0, False)
+    complete(engine, job, rank=0)
+    assert engine._resident_windows["reader"] == (b"x",)
+    assert not engine._reserved_prefetch
+    check_room()
+    engine.request_finished("reader")
+    engine._release_resident("first")
+    check_room()
+    engine._release_resident("second")
+    check_room()

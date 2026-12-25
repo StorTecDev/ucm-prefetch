@@ -241,7 +241,6 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
     from ucm.integration.vllm.v2.early_adapter import _select_components
     from ucm.integration.vllm.v2.early_worker import (
-        EarlyConnectorWorker,
         EarlyPrefetchWorker,
         MixedConnectorWorker,
     )
@@ -295,10 +294,10 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert scheduler_cls is UCMConnectorScheduler
     if mixed:
         assert worker_cls is MixedConnectorWorker
-    elif mode == "early" or retry_capacity:
-        assert worker_cls is EarlyConnectorWorker
-    elif mode == "bulk":
+    elif mode in ("early", "bulk") or retry_capacity:
         assert worker_cls is EarlyPrefetchWorker
+        assert worker_cls.start_load_kv is UCMConnectorWorker.start_load_kv
+        assert worker_cls._wait_layer_load is UCMConnectorWorker._wait_layer_load
     else:
         assert worker_cls is UCMConnectorWorker
     worker = worker_cls(

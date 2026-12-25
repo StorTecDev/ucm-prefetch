@@ -12,7 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
 from .early_prefetch import EarlyConnectorScheduler
-from .early_worker import EarlyConnectorWorker, EarlyPrefetchWorker, MixedConnectorWorker
+from .early_worker import EarlyPrefetchWorker, MixedConnectorWorker
 from .kv_cache_spec import RestorePolicy
 from .mixed import MixedConnectorScheduler
 from .runtime import UCMRuntimeContext
@@ -53,9 +53,9 @@ def _select_components(
         if not layer_window or failure_policy != "fail":
             raise ValueError("Mixed scheduling requires layerwise FA and fail policy")
         return MixedConnectorScheduler, MixedConnectorWorker
-    return EarlyConnectorScheduler, (
-        EarlyConnectorWorker if layer_window else EarlyPrefetchWorker
-    )
+    # Multi-grant prefetch still needs one completion per grant. Inherit
+    # native load submission and layer waits without the extra early window.
+    return EarlyConnectorScheduler, EarlyPrefetchWorker
 
 
 class UCMConnector(BaseConnector):

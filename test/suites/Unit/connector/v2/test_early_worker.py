@@ -247,7 +247,7 @@ def test_adapter_example_enables_early():
 
     from ucm.integration.vllm.v2.early_adapter import _select_components
     from ucm.integration.vllm.v2.early_prefetch import EarlyConnectorScheduler
-    from ucm.integration.vllm.v2.early_worker import EarlyConnectorWorker
+    from ucm.integration.vllm.v2.early_worker import EarlyPrefetchWorker
     from ucm.integration.vllm.v2.runtime import _load_launch_config
 
     root = Path(__file__).resolve().parents[5]
@@ -263,5 +263,5 @@ def test_adapter_example_enables_early():
     )
     assert _select_components(context, None, "fail") == (
         EarlyConnectorScheduler,
-        EarlyConnectorWorker,
+        EarlyPrefetchWorker,
     )

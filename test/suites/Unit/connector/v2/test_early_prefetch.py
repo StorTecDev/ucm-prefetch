@@ -219,7 +219,7 @@ def test_resident_prefix_survives_until_all_consumers_finish():
 
 
 def test_resident_budget_exhaustion_rechecks_lower_tier_once():
-    engine, req = _resident_request(capacity=1)
+    engine, req = _resident_request(capacity=0)
     store = engine._store_scheduler
     store.prepare_load.assert_not_called()
     engine._lookup_hit_tokens.return_value = (128, (b"second",))
@@ -235,7 +235,7 @@ def test_resident_budget_exhaustion_rechecks_lower_tier_once():
 
 
 def test_recheck_denial_keeps_demand_available():
-    engine, req = _resident_request(capacity=1)
+    engine, req = _resident_request(capacity=0)
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = lambda _: ()
     engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
@@ -302,7 +302,7 @@ def test_resident_capacity_reused_after_cancel():
 
 
 def test_partial_recheck_revalidates_after_each_grant():
-    engine, req = _resident_request(capacity=1)
+    engine, req = _resident_request(capacity=0)
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = [(b"a",), (b"b",)]
     engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
@@ -330,7 +330,7 @@ def test_initial_prefetch_rejection_does_not_retry_in_same_probe():
 def test_resident_pin_failure_rechecks_without_leaking_or_spinning():
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
-    engine, req = _resident_request(capacity=1)
+    engine, req = _resident_request(capacity=0)
     engine.request_finished(req.request_id)
     store = engine._store_scheduler
     store._proxy.UcmError = RuntimeError
@@ -455,6 +455,8 @@ def test_priority_charges_unpublished_work_without_extra_lookups(observed):
 
     engine = scheduler()
     engine._cache_windows = True
+    engine._resident_limit = 2
+    engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
     engine.on_new_request(request("existing", 2))
     active = dispatch(engine).requests["existing"].prefetch_job
     engine._resident_windows["pinned"] = (b"r:0",)
@@ -661,7 +663,7 @@ def test_capacity_retry_bounded_backlog_rotates_without_another_release():
 
 
 def test_capacity_retry_recheck_denied_until_demand_window_closes():
-    engine, req = _resident_request(capacity=1)
+    engine, req = _resident_request(capacity=0)
     engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = [(), (b"b",)]
@@ -681,7 +683,7 @@ def test_capacity_retry_recheck_denied_until_demand_window_closes():
 def test_mixed_hits_stay_pinned_through_refusal_retry_and_handoff():
     engine = scheduler(ranks=2)
     engine._cache_windows = True
-    engine._resident_limit = 2
+    engine._resident_limit = 3
     req = request("wait")
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = [(b"owner:0",), (), (b"wait:1",)]
@@ -730,7 +732,7 @@ def test_unpublished_shared_fill_cannot_be_pinned_or_released_as_ready():
 def test_partial_mixed_pin_returns_on_failed_prefetch():
     engine = scheduler()
     engine._cache_windows = True
-    engine._resident_limit = 1
+    engine._resident_limit = 2
     store = engine._store_scheduler
     store.lookup_on_prefix.side_effect = lambda keys: (0, keys != (b"r:0",))
     store.prepare_prefetch.side_effect = [(b"r:1",)]
@@ -764,11 +766,25 @@ def test_full_l1_waiter_retries_protection_only_after_pin_release():
     assert engine._resident_count == 0
 
 
-def test_prefix_too_large_for_pin_budget_stays_on_demand():
+def test_prefix_larger_than_budget_keeps_partial_pin_until_demand():
     engine, req = _resident_request(capacity=1)
-    assert not engine._capacity_waiters
+    assert "warm" in engine._capacity_waiters
+    assert engine._resident_count == 1
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
-    engine._store_scheduler.prepare_load.assert_not_called()
+    pinned = engine._resident_windows["warm"]
+    engine.update_state_after_alloc(req, 256)
+    assert not engine._capacity_waiters
+    keys = pinned + (b"suffix",)
+    job = engine._prepare_load_plan("warm", _load_plan(keys)).prepared_job
+    store = engine._store_scheduler
+    assert [call[0] for call in store.method_calls] == [
+        "prepare_load", "prepare_load", "finish_load"
+    ]
+    store.prepare_load.assert_called_with(keys)
+    store.finish_load.assert_called_once_with(pinned, False)
+    assert not engine._resident_count
+    complete(engine, job)
+    store.finish_load.assert_called_with(keys, True)
 
 
 def test_shared_resident_prefix_charged_once_even_at_limit():
@@ -837,3 +853,80 @@ def test_shared_mixed_confirmation_at_limit():
     assert engine._resident_count == 2
     engine.request_finished(req.request_id)
     assert not engine._resident_count
+
+
+def test_joint_budget_tracks_only_native_grants_through_all_receipts():
+    engine = scheduler(ranks=2)
+    engine._cache_windows = True
+    engine._resident_limit = 3
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    req = request("first", 4)
+    engine.on_new_request(req)
+    job = dispatch(engine).requests["first"].prefetch_job
+    store.prepare_prefetch.assert_called_once_with((b"first:0", b"first:1", b"first:2"))
+    assert engine._reserved_prefetch == {b"first:0"}
+
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    engine._pin_confirmed("second", 1.0, (b"x", b"y", b"z", b"first:0"))
+    assert engine._resident_windows["second"] == (b"x", b"y")
+    complete(engine, job, rank=1)
+    complete(engine, job, rank=1)
+    assert engine._reserved_prefetch == {b"first:0"}
+    assert engine._resident_count == 2
+    complete(engine, job, rank=0)
+    assert not engine._reserved_prefetch
+    assert engine._resident_count == 3
+    assert engine._resident_windows["first"] == job.ucm_keys
+    engine._release_resident("second")
+    engine.request_finished("first")
+    assert not engine._resident_holders
+
+
+@pytest.mark.parametrize("reason", ["unsent", "sent", "failed", "hbm", "preempt"])
+def test_joint_credit_outlives_sent_parent_until_terminal(reason):
+    engine = scheduler(ranks=2)
+    engine._cache_windows = True
+    engine._resident_limit = 1
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    req = request("reader", 1)
+    engine.on_new_request(req)
+    engine.prepare_waiting()
+    assert engine._reserved_prefetch == {b"reader:0"}
+    if reason == "unsent":
+        engine.request_finished("reader")
+        store.finish_prefetch.assert_called_once_with((b"reader:0",), False)
+    else:
+        job = dispatch(engine).requests["reader"].prefetch_job
+        if reason == "sent":
+            engine.request_finished("reader")
+        elif reason == "hbm":
+            assert engine.get_num_new_matched_tokens(req, 128) == (0, False)
+        elif reason == "preempt":
+            req.num_preemptions += 1
+        complete(engine, job, success=reason != "failed")
+        assert engine._reserved_prefetch == {b"reader:0"}
+        store.lookup_on_prefix.return_value = (0, False)
+        complete(engine, job, rank=1)
+        store.finish_prefetch.assert_called_once_with(job.ucm_keys, reason != "failed")
+    assert not engine._reserved_prefetch
+    assert not engine._resident_holders
+    store.prepare_load.assert_not_called()
+
+
+def test_joint_budget_shares_published_pins_and_skips_pending_keys():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 2
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, b"busy" in keys)
+    engine._pin_confirmed("first", 1.0, (b"a", b"busy"))
+    engine._pin_confirmed("second", 2.0, (b"b", b"b", b"c", b"a"))
+    assert engine._resident_windows == {"first": (b"a",), "second": (b"b", b"a")}
+    assert engine._resident_count == 2
+    engine._release_resident("first")
+    assert engine._resident_count == 2
+    engine._release_resident("second")
+    assert not engine._resident_holders

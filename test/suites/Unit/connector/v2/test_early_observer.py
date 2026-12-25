@@ -147,7 +147,7 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
         result = scheduler.schedule()
         meta = result.kv_connector_metadata
         assert [call.args[0] for call in store.prepare_prefetch.call_args_list] == [
-            near, cold
+            near[1:2], cold
         ]
         assert engine._resident_windows["near"] == (near[0], near[2])
         assert not engine._resident_windows.get("cold")

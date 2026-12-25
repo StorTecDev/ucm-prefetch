@@ -220,6 +220,7 @@ def _complete_step(worker, engine, group, meta):
         (128, 80, False, "mixed"),
         (0, 80, False, "early"),
         (0, 80, False, "retry"),
+        (0, 80, False, "shared_retry"),
         (0, 80, False, "bulk"),
         (0, 80, True, "demand"),
         (0, 80, True, "bulk_demand"),
@@ -248,6 +249,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
     mixed = mode == "mixed"
+    retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
     scheduler = _make_scheduler(
         tmp_path,
@@ -255,7 +257,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         prefetch=None if mode == "early" else prefetch,
         layerwise=not mode.startswith("bulk"),
         early=mode != "standard",
-        single_slot=mode == "retry",
+        single_slot=retry_capacity,
     )
     layout = scheduler.kv_cache_config
     group = layout.kv_cache_groups[0]
@@ -277,7 +279,10 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     pending = request("candidate", candidate, 9)
     keys = make_ucm_chunk_ids(engine._chunk_hasher(pending)[:2], group_id=0)
     size = 2 * group.kv_cache_spec.page_size_bytes
-    source = _seed_lower_tier(ctx, keys, size)
+    producer = request("producer", 17, 9 if mode == "shared_retry" else 7)
+    producer_keys = make_ucm_chunk_ids(engine._chunk_hasher(producer)[:1], group_id=0)
+    seed = keys + tuple(producer_keys) if mode == "retry" else keys
+    source = _seed_lower_tier(ctx, seed, size)[: len(keys) * size]
     tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
     scheduler_cls, worker_cls = _select_components(
         ctx, MixedBatchScheduler if mixed else None, "fail"
@@ -289,7 +294,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert scheduler_cls is UCMConnectorScheduler
     if mixed:
         assert worker_cls is MixedConnectorWorker
-    elif mode in ("early", "retry"):
+    elif mode == "early" or retry_capacity:
         assert worker_cls is EarlyConnectorWorker
     else:
         assert worker_cls is UCMConnectorWorker
@@ -304,30 +309,39 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert handshake.cache_block_size == size
         engine.set_xfer_handshake_metadata({0: handshake})
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
-        if mode == "retry":
-            # The first request shares only the first block. The second
-            # cannot prefetch its private suffix until the first IO finishes.
-            engine.on_new_request(request("producer", 17, 9))
+        if retry_capacity:
+            engine.on_new_request(producer)
         scheduler.add_request(pending)
-        if mode == "retry":
+        if retry_capacity:
             assert not (tmp_path / ".ucm_read_leases").exists()
             empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
             first = engine.build_connector_meta(empty)
             assert list(first.requests) == ["producer"]
-            assert first.requests["producer"].prefetch_job.ucm_keys == keys[:1]
+            assert first.requests["producer"].prefetch_job.ucm_keys == tuple(producer_keys)
             assert "candidate" in engine._capacity_waiters
             engine.request_finished("producer")
             _complete_step(worker, engine, group, first)
             retry = engine.build_connector_meta(empty)
-            assert retry.requests["candidate"].prefetch_job.ucm_keys == keys[1:]
-            assert (engine._retry_attempts, engine._retry_grants) == (1, 1)
-            _complete_step(worker, engine, group, retry)
-            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
+            if mode == "retry":
+                assert retry.requests["candidate"].prefetch_job.ucm_keys == keys[:1]
+                assert (engine._retry_attempts, engine._retry_grants) == (1, 1)
+                _complete_step(worker, engine, group, retry)
+            else:
+                # The published shared block now owns the sole residency credit.
+                # The private suffix must be left to demand, not prefetched twice.
+                assert not retry.requests
+                assert (engine._retry_attempts, engine._retry_grants) == (1, 0)
+            assert engine._resident_windows["candidate"] == keys[:1]
+            assert not engine._reserved_prefetch
+            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
             demand = scheduler.schedule()
             assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
             plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
             _verify_layers(worker, plan, keys, size, source)
+            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
+            assert not engine._resident_holders
+            assert not engine._capacity_waiters
             assert not (tmp_path / ".ucm_read_leases").exists()
             return
         if normal:

@@ -379,9 +379,18 @@ def test_reissued_prefetch_waits_for_all_ranks_on_failure():
 
 
 @pytest.mark.parametrize(
-    ("ratio", "expected"), [(0.25, 4894), (0.0, 0), (1.0, 0), (0.9, 933)]
+    ("ratio", "exclusive", "expected"),
+    [
+        (0.0, 1024, 0),
+        (0.25, 1024, 4894),
+        (0.5, 1024, 9788),
+        (0.9, 1024, 17618),
+        (1.0, 1024, 18551),
+        (1.0, 0, 19575),
+        (1.0, 20000, 9788),
+    ],
 )
-def test_resident_limit_uses_native_aligned_slots(monkeypatch, ratio, expected):
+def test_joint_limit_uses_native_aligned_slots(monkeypatch, ratio, exclusive, expected):
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
@@ -392,6 +401,7 @@ def test_resident_limit_uses_native_aligned_slots(monkeypatch, ratio, expected):
         "store_pipeline": "Cache|Posix",
         "cache_buffer_capacity_gb": 23,
         "cache_prefetch_window_ratio": ratio,
+        "cache_load_exclusive_buffer_number": exclusive,
     }
     monkeypatch.setattr(
         UCMConnectorScheduler, "set_xfer_handshake_metadata", lambda *_: None
@@ -1125,5 +1135,27 @@ def test_new_lower_suffix_obeys_frozen_order_without_blocking_demand():
     engine.request_finished("reader")
     engine.request_finished(warm.request_id)
     complete(engine, retry["waiting"].prefetch_job, success=False)
+    assert not engine._reserved_prefetch
+    assert not engine._resident_holders
+
+
+def test_joint_room_counts_unique_pins_and_active_grants_once():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 5
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    engine._pin_confirmed("first", 0.0, (b"shared", b"other"))
+    engine._pin_confirmed("second", 0.0, (b"shared",))
+    engine.on_new_request(request("active", 1))
+    # An unrelated producer already owns one of the remaining three credits.
+    engine._refresh_attempt(engine._request_states["active"])
+    assert engine._prepare_prefetch("active", (b"inflight",), 128)
+    offered = (b"shared", b"inflight", b"one", b"two", b"one", b"three")
+    assert engine._window_keys(offered, prefetch=True) == (b"one", b"two")
+    engine.request_finished("active")
+    assert engine._window_keys(offered, prefetch=True) == (b"inflight", b"one", b"two")
+    engine._release_resident("first")
+    engine._release_resident("second")
     assert not engine._reserved_prefetch
     assert not engine._resident_holders

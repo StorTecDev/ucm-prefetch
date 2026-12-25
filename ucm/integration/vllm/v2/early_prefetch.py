@@ -114,14 +114,15 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         alignment = 4096
         slot_bytes = ((block_size + alignment - 1) // alignment) * alignment
         slots = (int(cfg.get("cache_buffer_capacity_gb", 128)) << 30) // slot_bytes
-        # PrepareLoad pins existing slots outside V2's speculative quota.
-        # Leave space for both the native prefetch budget and demand reserve.
+        # Early pins outlive FinishPrefetch. Charge them and outstanding grants
+        # to one window; reserving the prefetch budget again would shrink it
+        # as the configured ratio increases. V2 still grants physical slots.
         ratio = float(cfg.get("cache_prefetch_window_ratio", 0.25))
         budget = math.ceil(slots * ratio)
         self._retry_enabled = self.context.use_prefetch and budget > 0
         exclusive = int(cfg.get("cache_load_exclusive_buffer_number", 1024))
         reserve = min(exclusive, slots // 2)
-        self._resident_limit = max(0, min(budget, slots - budget - reserve))
+        self._resident_limit = min(budget, slots - reserve)
 
     @property
     def _resident_count(self) -> int:

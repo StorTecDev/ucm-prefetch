@@ -336,11 +336,15 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
             demand = scheduler.schedule()
             assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
+            assert engine._protected_count == 1
+            assert not engine._window_keys((b"extra",), prefetch=True)
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
+            assert engine._window_keys((b"extra",), prefetch=True) == (b"extra",)
+            assert not engine._load_credits
             plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
             _verify_layers(worker, plan, keys, size, source)
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
-            assert not engine._resident_holders
+            assert not engine._protection_counts
             assert not engine._capacity_waiters
             assert not (tmp_path / ".ucm_read_leases").exists()
             return

@@ -151,13 +151,13 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
         ]
         assert engine._resident_windows["near"] == (near[0], near[2])
         assert not engine._resident_windows.get("cold")
-        assert engine._resident_count == 2
+        assert engine._protected_count == 6
         assert meta.requests["near"].prefetch_job.ucm_keys == near[1:2]
         assert meta.requests["cold"].prefetch_job.ucm_keys == cold
         assert (engine._ranked_offers, engine._partial_offers) == (2, 1)
         assert engine._observation_misses == 0
         _complete_step(worker, engine, group, meta)
-        assert engine._resident_count == 6
+        assert engine._protected_count == 6
         assert set(engine._resident_windows["near"]) == set(near)
         assert engine._resident_windows["cold"] == cold
         assert store.lookup_on_prefix(near + cold) == (5, False)
@@ -166,12 +166,15 @@ def test_real_mixed_prefix_order_and_transfer(tmp_path):
         engine._prefetch_budget = 6
         engine._pin_confirmed("shared", 1.0, near)
         assert engine._resident_windows["shared"] == near
-        assert engine._resident_count == 6
+        assert engine._protected_count == 6
         engine._release_resident("shared")
-        assert engine._resident_count == 6
+        assert engine._protected_count == 6
         meta = scheduler.schedule().kv_connector_metadata
+        assert engine._protected_count == 6
+        assert len(engine._load_credits) == 2
         _complete_step(worker, engine, group, meta)
-        assert engine._resident_count == 0
+        assert not engine._load_credits
+        assert engine._protected_count == 0
         assert not engine._resident_windows
         for name, part, payload in (
             ("cold", cold, source[: 3 * size]),

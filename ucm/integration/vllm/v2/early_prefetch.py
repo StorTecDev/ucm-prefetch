@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from .protocol import UCMConnectorMetadata, UCMDispatchPlan
     from .runtime import UCMRuntimeContext, UCMStorageHandshake
+    from .store_client import PreparedJob
 
 
 logger = init_logger(__name__)
@@ -81,9 +82,10 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._cache_windows = False
         self._prefetch_budget = 0
         self._early_pin_ceiling: int | None = None
-        self._resident_holders: Counter[bytes] = Counter()
-        # Only the Store can create a producer. Its accepted keys are unique
-        # and disjoint from published pins until the final rank reports.
+        # A committed LOAD can outlive its request or overlap a mixed producer.
+        # Count logical owners per key, independently of native Store references.
+        self._load_credits: dict[int, tuple[bytes, ...]] = {}
+        self._protection_counts: Counter[bytes] = Counter()
         self._reserved_prefetch: set[bytes] = set()
         self._observer: PrefixObserver | None = None
         self._ranked_offers = 0
@@ -125,8 +127,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._early_pin_ceiling = slots - min(exclusive, slots // 2)
 
     @property
-    def _resident_count(self) -> int:
-        return len(self._resident_holders)
+    def _protected_count(self) -> int:
+        return len(self._protection_counts)
 
     def _window_keys(
         self, keys: tuple[bytes, ...], *, prefetch: bool = False
@@ -136,16 +138,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if not prefetch and self._early_pin_ceiling is not None:
             limit = min(limit, self._early_pin_ceiling)
 
-        # Both transitions below exclude the opposite set. FinishPrefetch
-        # removes a grant before acquiring its pin, so the union size is O(1)
-        # even for per-key residency probes on large prefixes.
-        protected = self._resident_count + len(self._reserved_prefetch)
-        room = max(0, limit - protected)
+        room = max(0, limit - self._protected_count)
         selected = []
         for block in dict.fromkeys(keys):
             if block in self._reserved_prefetch:
                 continue
-            if block in self._resident_holders:
+            if block in self._protection_counts:
                 # A second reader needs its own reference even at a full budget.
                 if not prefetch:
                     selected.append(block)
@@ -154,12 +152,15 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 room -= 1
         return tuple(selected)
 
-    def _forget_resident(self, keys: tuple[bytes, ...]) -> None:
+    def _drop_protection(self, keys: tuple[bytes, ...]) -> None:
         for block in keys:
-            if self._resident_holders[block] == 1:
-                del self._resident_holders[block]
+            count = self._protection_counts[block]
+            if count == 1:
+                del self._protection_counts[block]
+            elif count > 1:
+                self._protection_counts[block] = count - 1
             else:
-                self._resident_holders[block] -= 1
+                raise RuntimeError("Early protection released twice")
 
     def _hold_resident(self, key: str, tokens: int) -> None:
         state = self._request_states[key]
@@ -202,7 +203,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             return
         self._resident_windows[key] = current + fresh
-        self._resident_holders.update(fresh)
+        self._protection_counts.update(fresh)
 
     def _pin_confirmed(
         self, key: str, entered: float, keys: tuple[bytes, ...]
@@ -255,8 +256,30 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._resident_since.pop(key, None)
         keys = self._resident_windows.pop(key, ())
         if keys:
-            self._finish_unused_load(keys)
-            self._forget_resident(keys)
+            self._store_scheduler.finish_load(keys, False)
+            before = self._protected_count
+            self._drop_protection(keys)
+            if self._protected_count < before:
+                self._capacity_generation += 1
+
+    def _handoff_load_credit(
+        self, key: str, job: PreparedJob, *, prefetch_id: int | None = None
+    ) -> None:
+        """Carry only this request's early keys into a separate demand window."""
+        held = self._resident_windows.get(key, ())
+        producer = ()
+        if prefetch_id is not None and self._cache_windows:
+            producer = self._pending_jobs[prefetch_id].prepared_job.ucm_keys
+        if held or producer:
+            # HBM can remove part of the prefix, and demand can add a suffix.
+            # Take the overlap before closing the old window to avoid a gap.
+            overlap = set(held)
+            overlap.update(producer)
+            overlap.intersection_update(job.ucm_keys)
+            if overlap:
+                self._load_credits[job.job_id] = tuple(overlap)
+                self._protection_counts.update(overlap)
+        self._release_resident(key)
 
     def _prepare_load_plan(
         self, request_id: str, plan: UCMDispatchPlan
@@ -270,14 +293,18 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
             del self._resident_windows[request_id]
             self._resident_since.pop(request_id, None)
-            self._forget_resident(keys)
+            self._load_credits[job.job_id] = keys
             return replace(plan, prepared_job=job)
         try:
-            # HBM can cover more of the prefix at allocation. Open the smaller
-            # demand window before dropping the original pin to avoid a gap.
-            return super()._prepare_load_plan(request_id, plan)
-        finally:
+            prepared = super()._prepare_load_plan(request_id, plan)
+        except Exception:
             self._release_resident(request_id)
+            raise
+        if prepared.prepared_job is None:
+            self._release_resident(request_id)
+        else:
+            self._handoff_load_credit(request_id, prepared.prepared_job)
+        return prepared
 
     def on_new_request(self, request: Request) -> None:
         key = str(request.request_id)
@@ -384,11 +411,20 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             and job.completed_ranks == self._expected_worker_ranks
         ]
         pending = len(self._pending_jobs)
-        super()._complete_ready_jobs()
+        try:
+            super()._complete_ready_jobs()
+        finally:
+            # V2 removes a parent only after FinishLoad returns. An exception
+            # closing another parent must not strand credits already released.
+            if len(self._pending_jobs) < pending:
+                for job_id in tuple(self._load_credits):
+                    if job_id not in self._pending_jobs:
+                        self._drop_protection(self._load_credits.pop(job_id))
+                for job in completed:
+                    if job.prepared_job.job_id not in self._pending_jobs:
+                        self._forget_prefetch(job.prepared_job.ucm_keys)
+                self._capacity_generation += 1
         for job in completed:
-            # FinishPrefetch has now run. No other scheduler work can take
-            # the credit between this release and the resident handoff.
-            self._reserved_prefetch.difference_update(job.prepared_job.ucm_keys)
             key = job.request_id
             state = self._request_states.get(key)
             if job.failed:
@@ -406,8 +442,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 and not state.request.skip_reading_external_kv
             ):
                 self._pin_confirmed(key, entered, job.prepared_job.ucm_keys)
-        if len(self._pending_jobs) < pending:
-            self._capacity_generation += 1
+
+    def _forget_prefetch(self, keys: tuple[bytes, ...]) -> None:
+        if self._cache_windows:
+            self._reserved_prefetch.difference_update(keys)
+            self._drop_protection(keys)
 
     def _stop_waiting(self, key: str) -> None:
         self._arrivals.pop(key, None)
@@ -532,6 +571,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return False
         if self._cache_windows:
             self._reserved_prefetch.update(accepted_keys)
+            self._protection_counts.update(accepted_keys)
         job_id = self._allocate_job_id()
         self._track_prepared_job(
             job_id, JobOperation.PREFETCH, request_id, accepted_keys
@@ -677,7 +717,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         pending = len(self._pending_jobs)
         super().request_finished(request_id)
         if unsent is not None:
-            self._reserved_prefetch.difference_update(unsent.prepared_job.ucm_keys)
+            self._forget_prefetch(unsent.prepared_job.ucm_keys)
         if len(self._pending_jobs) < pending:
             # Cancellation before dispatch has no worker completion callback.
             self._capacity_generation += 1

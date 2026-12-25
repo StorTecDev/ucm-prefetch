@@ -213,9 +213,107 @@ def test_resident_prefix_survives_until_all_consumers_finish():
     for rank in (0, 0, 1, 2):
         complete(engine, plan.prepared_job, rank)
         store.finish_load.assert_not_called()
+        assert engine._protected_count == 2
     complete(engine, plan.prepared_job, 3)
     store.finish_load.assert_called_once_with(keys, True)
+    assert not engine._load_credits
+    assert not engine._protected_count
     assert not engine.has_pending_push_work()
+
+
+def test_load_credit_preserves_frozen_waiters_until_last_rank():
+    engine = scheduler(ranks=4)
+    engine._cache_windows = True
+    engine._prefetch_budget = 1000
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    first = request("a", 1000)
+    engine.on_new_request(first)
+    prefetch = dispatch(engine).requests["a"].prefetch_job
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    for rank in range(4):
+        complete(engine, prefetch, rank)
+    assert engine._resident_windows["a"] == prefetch.ucm_keys
+
+    engine.update_state_after_alloc(first, 1000 * 128)
+    store.lookup_on_prefix.side_effect = None
+    engine.on_new_request(request("b", 500))
+    assert not dispatch(engine).requests
+    assert list(engine._capacity_waiters) == ["b"]
+    age = engine._continuations["b"]
+    generation = engine._capacity_generation
+    job = engine._prepare_load_plan("a", _load_plan(prefetch.ucm_keys)).prepared_job
+    engine.on_new_request(request("c", 600))
+    assert not dispatch(engine).requests
+    assert list(engine._capacity_waiters) == ["b", "c"]
+    for rank in (0, 0, 1, 2):
+        complete(engine, job, rank)
+        assert engine._protected_count == 1000
+        assert engine._capacity_generation == generation
+        assert not engine._retry_available()
+    store.finish_load.assert_not_called()
+
+    complete(engine, job, 3)
+    store.finish_load.assert_called_once_with(prefetch.ucm_keys, True)
+    assert not engine._protected_count
+    assert engine._retry_available()
+    assert engine._continuations["b"] == age
+    retry = dispatch(engine).requests
+    assert list(retry) == ["b", "c"]
+    assert len(retry["b"].prefetch_job.ucm_keys) == 500
+    assert len(retry["c"].prefetch_job.ucm_keys) == 500
+    assert engine._protected_count == 1000
+
+
+def test_shared_load_credit_survives_failed_and_cancelled_reader():
+    engine, req = _resident_request(ranks=2, capacity=2)
+    keys = engine._resident_windows[req.request_id]
+    hashes = engine._request_states[req.request_id].chunk_hashes
+    engine._chunk_hasher = lambda _: hashes
+    engine.on_new_request(request("other"))
+    engine.prepare_waiting()
+    first = engine._prepare_load_plan("warm", _load_plan(keys)).prepared_job
+    second = engine._prepare_load_plan("other", _load_plan(keys)).prepared_job
+    assert engine._protected_count == len(keys)
+    engine.request_finished("other")
+    complete(engine, second, 1, success=False)
+    assert len(engine._load_credits) == 2
+    complete(engine, second, 0)
+    engine._store_scheduler.finish_load.assert_called_once_with(keys, False)
+    assert list(engine._load_credits) == [first.job_id]
+    assert not engine._window_keys((b"new",), prefetch=True)
+    complete(engine, first, 0)
+    complete(engine, first, 1)
+    assert not engine._protected_count
+    assert engine._window_keys((b"new",), prefetch=True) == (b"new",)
+
+
+def test_load_credit_retained_if_store_finish_raises():
+    engine, req = _resident_request(capacity=2)
+    keys = engine._resident_windows[req.request_id]
+    job = engine._prepare_load_plan("warm", _load_plan(keys)).prepared_job
+    generation = engine._capacity_generation
+    store = engine._store_scheduler
+    store.finish_load.side_effect = RuntimeError("unfinished")
+    with pytest.raises(RuntimeError, match="unfinished"):
+        complete(engine, job)
+    assert engine._capacity_generation == generation
+    assert engine._protected_count == 2
+    assert job.job_id in engine._pending_jobs
+    assert engine._load_credits[job.job_id] == keys
+
+
+def test_rejected_demand_has_no_phantom_load_credit():
+    engine, req = _resident_request(capacity=1)
+    store = engine._store_scheduler
+    keys = engine._resident_windows[req.request_id]
+    store._proxy.UcmError = ValueError
+    store.prepare_load.side_effect = RuntimeError("refused")
+    plan = engine._prepare_load_plan("warm", _load_plan(keys + (b"suffix",)))
+    assert plan.prepared_job is None
+    store.finish_load.assert_called_once_with(keys, False)
+    assert not engine._load_credits
+    assert not engine._protected_count
 
 
 def test_resident_budget_exhaustion_rechecks_lower_tier_once():
@@ -274,6 +372,8 @@ def test_hbm_growth_pins_remaining_suffix_before_dropping_original():
     engine._lookup_hit_tokens.return_value = (128, ())
     assert engine.get_num_new_matched_tokens(req, 128) == (128, False)
     plan = engine._prepare_load_plan("warm", _load_plan(keys[1:]))
+    assert engine._load_credits[plan.prepared_job.job_id] == keys[1:]
+    assert engine._protected_count == 1
     assert [c[0] for c in store.method_calls] == [
         "prepare_load",
         "prepare_load",
@@ -283,7 +383,7 @@ def test_hbm_growth_pins_remaining_suffix_before_dropping_original():
     store.finish_load.assert_called_once_with(keys, False)
     complete(engine, plan.prepared_job)
     store.finish_load.assert_called_with(keys[1:], True)
-    assert engine._resident_count == 0
+    assert engine._protected_count == 0
 
 
 def test_resident_capacity_reused_after_cancel():
@@ -302,7 +402,7 @@ def test_resident_capacity_reused_after_cancel():
     assert store.prepare_load.call_count == 2
     engine.shutdown()
     assert store.finish_load.call_count == 2
-    assert engine._resident_count == 0
+    assert engine._protected_count == 0
 
 
 def test_partial_recheck_revalidates_after_each_grant():
@@ -358,7 +458,7 @@ def test_resident_pin_failure_rechecks_without_leaking_or_spinning():
     store.prepare_prefetch.assert_called_once()
     engine.request_finished(req.request_id)
     store.finish_load.assert_not_called()
-    assert engine._resident_count == 0
+    assert engine._protected_count == 0
 
 
 def test_reissued_prefetch_waits_for_all_ranks_on_failure():
@@ -721,25 +821,26 @@ def test_mixed_hits_stay_pinned_through_refusal_retry_and_handoff():
     engine.prepare_waiting()
     store.prepare_load.assert_called_once_with((b"wait:0",))
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
-    assert engine._resident_count == 1
+    assert engine._protected_count == 2
     assert store.prepare_prefetch.call_count == 2
     engine.request_finished("owner")
     job = dispatch(engine).requests["wait"].prefetch_job
     complete(engine, job, rank=1)
-    assert engine._resident_count == 1
+    assert engine._protected_count == 2
     store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
     complete(engine, job)
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     keys = (b"wait:0", b"wait:1")
     assert engine._resident_windows["wait"] == keys
     assert store.prepare_load.call_count == 2
     plan = engine._prepare_load_plan("wait", _load_plan(keys))
-    assert engine._resident_count == 0
+    assert engine._protected_count == 2
     engine.request_finished("wait")
     complete(engine, plan.prepared_job)
     store.finish_load.assert_not_called()
     complete(engine, plan.prepared_job, rank=1)
     store.finish_load.assert_called_once_with(keys, True)
+    assert not engine._protected_count
 
 
 def test_unpublished_shared_fill_cannot_be_pinned_or_released_as_ready():
@@ -765,11 +866,11 @@ def test_partial_mixed_pin_returns_on_failed_prefetch():
     store.prepare_prefetch.side_effect = [(b"r:1",)]
     engine.on_new_request(request("r"))
     job = dispatch(engine).requests["r"].prefetch_job
-    assert engine._resident_count == 1
+    assert engine._protected_count == 2
     complete(engine, job, success=False)
     assert not dispatch(engine).requests
     store.finish_load.assert_called_once_with((b"r:0",), False)
-    assert not engine._resident_count
+    assert not engine._protected_count
 
 
 def test_full_l1_waiter_retries_protection_only_after_pin_release():
@@ -778,7 +879,7 @@ def test_full_l1_waiter_retries_protection_only_after_pin_release():
     engine.on_new_request(second)
     engine.prepare_waiting()
     assert "second" in engine._capacity_waiters
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine._lookup_hit_tokens.reset_mock()
     assert not dispatch(engine).requests
     engine._lookup_hit_tokens.assert_not_called()
@@ -787,16 +888,16 @@ def test_full_l1_waiter_retries_protection_only_after_pin_release():
     assert not dispatch(engine).requests
     assert len(engine._resident_windows["second"]) == 2
     assert not engine._capacity_waiters
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine._store_scheduler.prepare_prefetch.assert_not_called()
     engine.request_finished("second")
-    assert engine._resident_count == 0
+    assert engine._protected_count == 0
 
 
 def test_prefix_larger_than_budget_keeps_partial_pin_until_demand():
     engine, req = _resident_request(capacity=1)
     assert "warm" in engine._capacity_waiters
-    assert engine._resident_count == 1
+    assert engine._protected_count == 1
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
     pinned = engine._resident_windows["warm"]
     engine.update_state_after_alloc(req, 256)
@@ -809,8 +910,10 @@ def test_prefix_larger_than_budget_keeps_partial_pin_until_demand():
     ]
     store.prepare_load.assert_called_with(keys)
     store.finish_load.assert_called_once_with(pinned, False)
-    assert not engine._resident_count
+    assert engine._protected_count == 1
+    assert set(engine._load_credits[job.job_id]) == set(pinned)
     complete(engine, job)
+    assert not engine._protected_count
     store.finish_load.assert_called_with(keys, True)
 
 
@@ -824,18 +927,19 @@ def test_shared_resident_prefix_charged_once_even_at_limit():
     engine.on_new_request(second)
     engine.prepare_waiting()
     assert engine._resident_windows["other"] == keys
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     assert not engine._capacity_waiters
     assert [c.args[0] for c in store.prepare_load.call_args_list] == [keys, keys]
 
     engine.request_finished(first.request_id)
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     store.finish_load.assert_called_once_with(keys, False)
     job = engine._prepare_load_plan("other", _load_plan(keys)).prepared_job
-    assert not engine._resident_count
+    assert engine._protected_count == 2
     engine.request_finished("other")
     assert store.finish_load.call_count == 1
     complete(engine, job)
+    assert not engine._protected_count
     assert store.finish_load.call_count == 2
     assert store.finish_load.call_args.args == (keys, True)
 
@@ -847,22 +951,22 @@ def test_overlapping_windows_charge_only_new_keys_on_retry():
     for key in ("second", "third"):
         engine.on_new_request(request(key))
     engine.prepare_waiting()
-    assert engine._resident_count == 3
+    assert engine._protected_count == 3
     second = engine._resident_windows["second"]
     assert len(second) == 2
     assert second[0] == engine._resident_windows[first.request_id][0]
     assert list(engine._capacity_waiters) == ["third"]
     engine.request_finished(first.request_id)
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     assert not dispatch(engine).requests
     assert not engine._capacity_waiters
-    assert engine._resident_count == 3
+    assert engine._protected_count == 3
     third = engine._resident_windows["third"]
     assert len(third) == 2 and third[0] == second[0] and third[1] != second[1]
     engine.request_finished("third")
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine.request_finished("second")
-    assert not engine._resident_count
+    assert not engine._protected_count
 
 
 def test_shared_mixed_confirmation_at_limit():
@@ -875,11 +979,11 @@ def test_shared_mixed_confirmation_at_limit():
     store.lookup_on_prefix.return_value = (1, False)
     engine._protect_mixed_hits(_Offer("s", 1.0, 384, (*keys, b"miss"), (b"miss",)))
     assert engine._resident_windows["s"] == keys
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine._release_resident("s")
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine.request_finished(req.request_id)
-    assert not engine._resident_count
+    assert not engine._protected_count
 
 
 def test_joint_budget_tracks_only_native_grants_through_all_receipts():
@@ -901,14 +1005,14 @@ def test_joint_budget_tracks_only_native_grants_through_all_receipts():
     complete(engine, job, rank=1)
     complete(engine, job, rank=1)
     assert engine._reserved_prefetch == {b"first:0"}
-    assert engine._resident_count == 2
+    assert engine._protected_count == 3
     complete(engine, job, rank=0)
     assert not engine._reserved_prefetch
-    assert engine._resident_count == 3
+    assert engine._protected_count == 3
     assert engine._resident_windows["first"] == job.ucm_keys
     engine._release_resident("second")
     engine.request_finished("first")
-    assert not engine._resident_holders
+    assert not engine._protection_counts
 
 
 @pytest.mark.parametrize("reason", ["unsent", "sent", "failed", "hbm", "preempt"])
@@ -939,7 +1043,7 @@ def test_joint_credit_outlives_sent_parent_until_terminal(reason):
         complete(engine, job, rank=1)
         store.finish_prefetch.assert_called_once_with(job.ucm_keys, reason != "failed")
     assert not engine._reserved_prefetch
-    assert not engine._resident_holders
+    assert not engine._protection_counts
     store.prepare_load.assert_not_called()
 
 
@@ -952,11 +1056,11 @@ def test_joint_budget_shares_published_pins_and_skips_pending_keys():
     engine._pin_confirmed("first", 1.0, (b"a", b"busy"))
     engine._pin_confirmed("second", 2.0, (b"b", b"b", b"c", b"a"))
     assert engine._resident_windows == {"first": (b"a",), "second": (b"b", b"a")}
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine._release_resident("first")
-    assert engine._resident_count == 2
+    assert engine._protected_count == 2
     engine._release_resident("second")
-    assert not engine._resident_holders
+    assert not engine._protection_counts
 
 
 def test_resumed_turn_keeps_original_position_after_partial_denial():
@@ -1059,7 +1163,7 @@ def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
     assert engine._resident_windows["wide"] == keys[:200]
     job = dispatch(engine).requests["wide"].prefetch_job
     assert job.ucm_keys == keys[200:394]
-    assert engine._resident_count + len(engine._reserved_prefetch) == 394
+    assert engine._protected_count == 394
     complete(engine, job)
     assert engine._resident_windows["wide"] == keys[:394]
     assert not engine._reserved_prefetch
@@ -1067,8 +1171,10 @@ def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
     engine.update_state_after_alloc(req, 560 * 128)
     demand = engine._prepare_load_plan("wide", _load_plan(keys))
     store.prepare_prefetch.assert_called_once_with(keys[200:394])
-    assert not engine._resident_holders
+    assert engine._protected_count == 394
     complete(engine, demand.prepared_job)
+    assert not engine._load_credits
+    assert not engine._protected_count
     assert not engine.has_pending_push_work()
 
 
@@ -1141,7 +1247,7 @@ def test_new_lower_suffix_obeys_frozen_order_without_blocking_demand():
     engine.request_finished(warm.request_id)
     complete(engine, retry["waiting"].prefetch_job, success=False)
     assert not engine._reserved_prefetch
-    assert not engine._resident_holders
+    assert not engine._protection_counts
 
 
 def test_joint_room_counts_unique_pins_and_active_grants_once():
@@ -1163,7 +1269,7 @@ def test_joint_room_counts_unique_pins_and_active_grants_once():
     engine._release_resident("first")
     engine._release_resident("second")
     assert not engine._reserved_prefetch
-    assert not engine._resident_holders
+    assert not engine._protection_counts
 
 
 def test_only_store_restricts_new_prefetch_to_live_headroom():
@@ -1177,7 +1283,7 @@ def test_only_store_restricts_new_prefetch_to_live_headroom():
     engine._pin_confirmed("second", 0.0, (b"shared",))
 
     def check_room():
-        pins = set(engine._resident_holders)
+        pins = {k for keys in engine._resident_windows.values() for k in keys}
         grants = engine._reserved_prefetch
         assert pins.isdisjoint(grants)
         free = max(0, engine._prefetch_budget - len(pins | grants))

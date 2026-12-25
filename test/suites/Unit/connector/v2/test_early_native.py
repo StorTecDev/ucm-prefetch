@@ -373,3 +373,51 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()
+
+
+def test_native_prefetch_leaves_demand_slots_at_full_ratio(tmp_path):
+    from ucm.integration.vllm.v2.runtime import ParallelRank, UCMStorageHandshake
+    from ucm.integration.vllm.v2.store_client import StoreWorkerClient
+
+    scheduler = _make_scheduler(tmp_path, mixed=False, prefetch=True)
+    engine = scheduler.connector.connector_scheduler
+    ctx = scheduler.connector.context
+    cfg = ctx.launch_config.get("store_config", ctx.launch_config)
+    cfg["cache_prefetch_window_ratio"] = 1.0
+    cfg["cache_load_exclusive_buffer_number"] = 2
+
+    # Eight large logical slots make the demand reserve observable without a
+    # large key set. The test closes real reservations before any file IO.
+    size = 128 << 20
+    runtime = dict(ctx.store_runtime(size), llm_role="worker")
+    worker = StoreWorkerClient(ctx.launch_config, runtime)
+    try:
+        handshake = UCMStorageHandshake(
+            rank=ParallelRank(),
+            cache_block_size=size,
+            shards_by_group=((0, ((0, 0),)),),
+        )
+        engine.set_xfer_handshake_metadata({0: handshake})
+        store = engine._store_scheduler
+        keys = tuple(i.to_bytes(16, "big") for i in range(1, 10))
+        offered = engine._window_keys(keys, prefetch=True)
+        assert offered == keys[:8]
+        assert engine._window_keys(keys) == keys[:6]
+
+        # A concurrent demand is invisible to the early ledger. The Store
+        # must limit this grant using current headroom and keep two slots.
+        store.prepare_load(keys[8:])
+        try:
+            granted = store.prepare_prefetch(offered)
+            try:
+                assert granted == keys[:5]
+                assert not store.prepare_prefetch(keys[5:7])
+                store.prepare_load(keys[5:7])
+                store.finish_load(keys[5:7], False)
+            finally:
+                store.finish_prefetch(granted, False)
+        finally:
+            store.finish_load(keys[8:], False)
+    finally:
+        worker.close()
+        scheduler.connector.shutdown()

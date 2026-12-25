@@ -295,6 +295,10 @@ def test_resident_capacity_reused_after_cancel():
     engine.request_finished(req.request_id)
     engine.on_new_request(request("third"))
     engine.prepare_waiting()
+    assert store.prepare_load.call_count == 1
+    assert not dispatch(engine).requests
+    assert len(engine._resident_windows["second"]) == 2
+    assert list(engine._capacity_waiters) == ["third"]
     assert store.prepare_load.call_count == 2
     engine.shutdown()
     assert store.finish_load.call_count == 2
@@ -306,11 +310,19 @@ def test_partial_recheck_revalidates_after_each_grant():
     store = engine._store_scheduler
     store.prepare_prefetch.side_effect = [(b"a",), (b"b",)]
     engine._lookup_hit_tokens.return_value = (256, (b"a", b"b"))
-    for shard in (b"a", b"b"):
-        assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
-        job = dispatch(engine).requests["warm"].prefetch_job
-        assert job.ucm_keys == (shard,)
-        complete(engine, job)
+    assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    first = dispatch(engine).requests["warm"].prefetch_job
+    assert first.ucm_keys == (b"a",)
+    complete(engine, first)
+    # If HBM allocation is deferred, speculative work resumes on the
+    # metadata pass. Repeated demand probes must not themselves enqueue it.
+    engine._lookup_hit_tokens.return_value = (256, (b"b",))
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert store.prepare_prefetch.call_count == 1
+    second = dispatch(engine).requests["warm"].prefetch_job
+    assert second.ucm_keys == (b"b",)
+    assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    complete(engine, second)
     engine._lookup_hit_tokens.return_value = (256, ())
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
     engine.request_finished("warm")
@@ -1043,3 +1055,41 @@ def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
     assert not engine._resident_holders
     complete(engine, demand.prepared_job)
     assert not engine.has_pending_push_work()
+
+
+def test_unrelated_inflight_turn_allows_new_arrival_to_use_spare_credit():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 2
+    engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
+    engine.on_new_request(request("a", 1))
+    a = dispatch(engine).requests["a"].prefetch_job
+    b = request("b", 1)
+    engine.on_new_request(b)
+    assert engine.get_num_new_matched_tokens(b, 0) == (None, False)
+    assert engine._reserved_prefetch == {b"a:0", b"b:0"}
+    engine.request_finished("b")
+    assert engine._reserved_prefetch == {b"a:0"}
+    engine.request_finished("a")
+    complete(engine, a)
+    assert not engine._reserved_prefetch
+
+
+def test_probe_cannot_spend_credit_released_to_a_frozen_waiter():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 1
+    engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
+    engine.on_new_request(request("active", 1))
+    engine.prepare_waiting()
+    engine.on_new_request(request("waiting", 2))
+    engine.prepare_waiting()
+    assert list(engine._capacity_waiters) == ["waiting"]
+    engine.request_finished("active")
+    fresh = request("fresh", 1)
+    engine.on_new_request(fresh)
+    assert engine.get_num_new_matched_tokens(fresh, 0) == (128, False)
+    assert not engine._reserved_prefetch
+    engine.update_state_after_alloc(fresh, 128)
+    assert list(dispatch(engine).requests) == ["waiting"]
+    assert engine._reserved_prefetch == {b"waiting:0"}

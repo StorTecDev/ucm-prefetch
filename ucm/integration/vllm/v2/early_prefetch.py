@@ -369,14 +369,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _complete_ready_jobs(self) -> None:
         # V2 closes windows only after all expected ranks report. A callback
         # alone (including a duplicate receipt) does not imply available space.
-        completed = []
-        if self._cache_windows and self._resident_limit:
-            for job in self._pending_jobs.values():
-                if (
-                    job.operation is JobOperation.PREFETCH
-                    and job.completed_ranks == self._expected_worker_ranks
-                ):
-                    completed.append(job)
+        completed = [
+            job for job in self._pending_jobs.values()
+            if job.operation is JobOperation.PREFETCH
+            and job.completed_ranks == self._expected_worker_ranks
+        ]
         pending = len(self._pending_jobs)
         super()._complete_ready_jobs()
         for job in completed:
@@ -388,6 +385,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if job.failed:
                 self._stop_waiting(key)
                 self._release_resident(key)
+                continue
+            if not self._cache_windows or not self._resident_limit:
                 continue
             entered = self._continuations.get(key, self._resident_since.get(key))
             if (
@@ -420,10 +419,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # model step and rotate refused requests behind older opportunities.
         retries = set()
         for _ in range(_MAX_RETRIES_PER_STEP):
-            if not self._capacity_waiters:
-                break
-            oldest = next(iter(self._capacity_waiters.values()))
-            if oldest.generation == self._capacity_generation:
+            if not self._retry_available():
                 break
             key, waiter = self._capacity_waiters.popitem(last=False)
             state = self._request_states.get(key)
@@ -447,14 +443,21 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if retry:
             self._retry_attempts += 1
         if self._prepare_prefetch(key, offer.keys, offer.tokens, offer.entered):
-            self._continuations.setdefault(key, offer.entered)
             if retry:
                 self._retry_grants += 1
         elif key not in self._capacity_waiters:
             self._continuations.pop(key, None)
 
+    def _retry_available(self) -> bool:
+        oldest = next(iter(self._capacity_waiters.values()), None)
+        return oldest is not None and oldest.generation != self._capacity_generation
+
     def prepare_waiting(self, *, retry_capacity: bool = False) -> None:
         """Resume eligible turns before admitting a fresh HRRN round."""
+        if not retry_capacity and self._retry_available():
+            # Probe-time admission must not spend a released slot ahead of a
+            # frozen turn. Retry after the engine has had its demand pass.
+            return
         retries = self._take_retries() if retry_capacity else set()
         # Finish each eligible handoff before a new lookup can pin that room.
         for key, entered in tuple(self._continuations.items()):
@@ -468,7 +471,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             elif key not in self._capacity_waiters:
                 del self._continuations[key]
 
-        if not self._arrivals:
+        if not self._arrivals or self._retry_available():
             return
         now = time.monotonic()
         rank = len(self._arrivals) > 1
@@ -518,6 +521,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             job_id, JobOperation.PREFETCH, request_id, accepted_keys
         )
         self._request_states[request_id].prefetch_job_id = job_id
+        if entered is not None:
+            # A stale L1 hit can also start a partial grant at demand time.
+            self._continuations.setdefault(request_id, entered)
         logger.info(
             "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
             "external_hit_tokens=%d",
@@ -573,13 +579,19 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return 0, False
         # A demand probe must not turn an eligible continuation into a fresh
         # wait for speculative IO. Resume it after scheduling if HBM was denied.
-        if self._arrivals and not self._continuations:
+        if self._arrivals and not any(
+            older not in self._capacity_waiters
+            and self._request_states[older].prefetch_job_id is None
+            for older in self._continuations
+        ):
             self.prepare_waiting()
         if state.prefetch_job_id is not None:
             return None, False
-        if state.num_preemptions != request.num_preemptions:
-            if state.num_preemptions is not None:
-                self._stop_waiting(key)
+        if (
+            state.num_preemptions is not None
+            and state.num_preemptions != request.num_preemptions
+        ):
+            self._stop_waiting(key)
             self._release_resident(key)
         self._refresh_attempt(state)
         # Only the demand probe knows the engine's actual HBM prefix. A

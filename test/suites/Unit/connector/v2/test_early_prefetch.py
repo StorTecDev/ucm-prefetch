@@ -930,3 +930,116 @@ def test_joint_budget_shares_published_pins_and_skips_pending_keys():
     assert engine._resident_count == 2
     engine._release_resident("second")
     assert not engine._resident_holders
+
+
+def test_resumed_turn_keeps_original_position_after_partial_denial():
+    engine = scheduler()
+    store = engine._store_scheduler
+    a, b, c = request("a", 3), request("b", 3), request("c", 1)
+    for req in (a, b):
+        engine.on_new_request(req)
+    engine._arrivals.update(a=1.0, b=1.0)
+    store.prepare_prefetch.side_effect = [
+        (b"a:0",), (b"b:0",), (), (b"a:1",), (b"b:1",), (b"c:0",)
+    ]
+    first = dispatch(engine).requests
+    assert list(first) == ["a", "b"]
+    complete(engine, first["a"].prefetch_job)
+    engine._lookup_hit_tokens = lambda hashes, *_: (
+        len(hashes) * 128, hashes[1:] or hashes
+    )
+    assert not dispatch(engine).requests
+    assert "a" in engine._capacity_waiters
+    assert engine._continuations["a"] == 1.0
+    complete(engine, first["b"].prefetch_job)
+    engine.on_new_request(c)
+    assert list(dispatch(engine).requests) == ["a", "b", "c"]
+    assert engine._continuations["a"] == 1.0
+
+
+def test_resumed_order_survives_fresh_short_offer_and_backfill():
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 3
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    store.prepare_prefetch.side_effect = [(), (b"b:0",), (b"a:0",), (b"c:0",)]
+    engine.on_new_request(request("a", 6))
+    engine.prepare_waiting()
+    assert list(engine._capacity_waiters) == ["a"]
+    engine.on_new_request(request("b", 1))
+    engine.prepare_waiting()
+    assert list(engine._undispatched_prefetch_jobs.values())[0].request_id == "b"
+    engine.request_finished("b")
+    engine.on_new_request(request("c", 1))
+    engine._arrivals["c"] = 0
+    assert list(dispatch(engine).requests) == ["a", "c"]
+    assert not engine._capacity_waiters
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_demand_probe_after_partial_completion_does_not_rearm_prefetch(committed):
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 2
+    req = request("reader")
+    engine.on_new_request(req)
+    store = engine._store_scheduler
+    published = set()
+    store.lookup_on_prefix.side_effect = lambda keys: (
+        len(keys) - 1, not published.issuperset(keys)
+    )
+    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    job = dispatch(engine).requests["reader"].prefetch_job
+    assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    published.update(job.ucm_keys)
+    complete(engine, job)
+    engine.on_new_request(request("new", 1))
+    assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    store.prepare_prefetch.assert_called_once()
+    assert engine._resident_windows["reader"] == (b"reader:0",)
+    if not committed:
+        retry = dispatch(engine).requests
+        assert list(retry) == ["reader"]
+        assert retry["reader"].prefetch_job.ucm_keys == (b"reader:1",)
+        return
+
+    engine.update_state_after_alloc(req, 256)
+    assert "reader" not in engine._continuations
+    assert "reader" not in dispatch(engine).requests
+    plan = engine._prepare_load_plan("reader", _load_plan((b"reader:0", b"reader:1")))
+    store.prepare_load.assert_called_with((b"reader:0", b"reader:1"))
+    store.finish_load.assert_called_once_with((b"reader:0",), False)
+    complete(engine, plan.prepared_job)
+    assert "reader" not in engine._resident_windows
+    assert "reader" not in engine._capacity_waiters
+
+
+def test_joint_admission_preserves_partial_prefix_without_waiting_for_quota():
+    from ucm.integration.vllm.v2.early_prefetch import _Offer
+
+    engine = scheduler()
+    engine._cache_windows = True
+    engine._resident_limit = 394
+    req = request("wide", 560)
+    engine.on_new_request(req)
+    engine._arrivals.clear()
+    engine._refresh_attempt(engine._request_states["wide"])
+    keys = engine._request_states["wide"].chunk_hashes
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda group: (len(group) - 1, False)
+    engine._admit_offer(_Offer("wide", 1.0, 560 * 128, keys, keys[200:]))
+    assert engine._resident_windows["wide"] == keys[:200]
+    job = dispatch(engine).requests["wide"].prefetch_job
+    assert job.ucm_keys == keys[200:394]
+    assert engine._resident_count + len(engine._reserved_prefetch) == 394
+    complete(engine, job)
+    assert engine._resident_windows["wide"] == keys[:394]
+    assert not engine._reserved_prefetch
+    assert engine.get_num_new_matched_tokens(req, 0) == (560 * 128, False)
+    engine.update_state_after_alloc(req, 560 * 128)
+    demand = engine._prepare_load_plan("wide", _load_plan(keys))
+    store.prepare_prefetch.assert_called_once_with(keys[200:394])
+    assert not engine._resident_holders
+    complete(engine, demand.prepared_job)
+    assert not engine.has_pending_push_work()

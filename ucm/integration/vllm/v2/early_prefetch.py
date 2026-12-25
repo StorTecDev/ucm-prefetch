@@ -50,10 +50,8 @@ class _Offer:
 
 @dataclass(frozen=True)
 class _CapacityWaiter:
-    entered: float
     generation: int
     preemptions: int
-    continuation: bool
 
 
 class EarlyConnectorScheduler(UCMConnectorScheduler):
@@ -66,6 +64,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def __init__(self, context: UCMRuntimeContext, *, recompute_tokens: int = 1):
         super().__init__(context, recompute_tokens=recompute_tokens)
         self._arrivals: dict[str, float] = {}
+        # Insertion order freezes each HRRN round. A blocked turn keeps its
+        # place here while the separate retry queue rotates release probes.
         self._continuations: dict[str, float] = {}
         self._capacity_waiters: OrderedDict[str, _CapacityWaiter] = OrderedDict()
         self._capacity_generation = 0
@@ -386,6 +386,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             key = job.request_id
             state = self._request_states.get(key)
             if job.failed:
+                self._stop_waiting(key)
                 self._release_resident(key)
                 continue
             entered = self._continuations.get(key, self._resident_since.get(key))
@@ -400,21 +401,24 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if len(self._pending_jobs) < pending:
             self._capacity_generation += 1
 
+    def _stop_waiting(self, key: str) -> None:
+        self._arrivals.pop(key, None)
+        self._continuations.pop(key, None)
+        self._capacity_waiters.pop(key, None)
+
     def _defer(self, key: str, entered: float) -> None:
         # The retry record owns no storage. Keep separately bounded resident
         # holds across a refusal, including earlier partial IO.
         self._deferrals += 1
+        self._continuations.setdefault(key, entered)
         self._capacity_waiters[key] = _CapacityWaiter(
-            entered,
-            self._capacity_generation,
-            self._request_states[key].request.num_preemptions,
-            key in self._continuations,
+            self._capacity_generation, self._request_states[key].request.num_preemptions
         )
 
-    def _take_retries(self) -> dict[str, _CapacityWaiter]:
+    def _take_retries(self) -> set[str]:
         # A single release can wake a long queue. Limit fresh Store lookups per
         # model step and rotate refused requests behind older opportunities.
-        retries = {}
+        retries = set()
         for _ in range(_MAX_RETRIES_PER_STEP):
             if not self._capacity_waiters:
                 break
@@ -431,52 +435,48 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 or state.request.num_preemptions != waiter.preemptions
                 or state.request.skip_reading_external_kv
             ):
+                self._continuations.pop(key, None)
                 self._release_resident(key)
                 continue
-            retries[key] = waiter
+            retries.add(key)
         return retries
 
+    def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
+        key = offer.request_id
+        self._protect_mixed_hits(offer)
+        if retry:
+            self._retry_attempts += 1
+        if self._prepare_prefetch(key, offer.keys, offer.tokens, offer.entered):
+            self._continuations.setdefault(key, offer.entered)
+            if retry:
+                self._retry_grants += 1
+        elif key not in self._capacity_waiters:
+            self._continuations.pop(key, None)
+
     def prepare_waiting(self, *, retry_capacity: bool = False) -> None:
-        """Freeze each HRRN round and backfill while older jobs are in flight."""
-        retries = self._take_retries() if retry_capacity else {}
-        for key, waiter in retries.items():
-            queue = self._continuations if waiter.continuation else self._arrivals
-            queue[key] = waiter.entered
-        if not self._arrivals and not self._continuations:
-            return
-        # A partial acceptance must not demote an existing request to the
-        # newest HRRN round. Re-query after publication because resident keys
-        # and the remaining external prefix can both change across steps.
-        offers = []
+        """Resume eligible turns before admitting a fresh HRRN round."""
+        retries = self._take_retries() if retry_capacity else set()
+        # Finish each eligible handoff before a new lookup can pin that room.
         for key, entered in tuple(self._continuations.items()):
+            if key in self._capacity_waiters:
+                continue
             if self._request_states[key].prefetch_job_id is not None:
                 continue
             offer = self._offer(key, entered)
-            if offer is None:
+            if offer is not None:
+                self._admit_offer(offer, retry=key in retries)
+            elif key not in self._capacity_waiters:
                 del self._continuations[key]
-            else:
-                offers.append(offer)
+
+        if not self._arrivals:
+            return
         now = time.monotonic()
         rank = len(self._arrivals) > 1
-        new_offers = (
-            self._offer(k, t, rank=rank) for k, t in self._arrivals.items()
-        )
-        offers.extend(self._order_new_offers([o for o in new_offers if o], now))
+        arrivals = (self._offer(k, t, rank=rank) for k, t in self._arrivals.items())
+        ordered = self._order_new_offers([offer for offer in arrivals if offer], now)
         self._arrivals.clear()
-        for offer in offers:
-            key = offer.request_id
-            # Like V1 deferred reservations, ranking itself takes no L1
-            # references for a mixed hit. Revalidate at the actual grant.
-            self._protect_mixed_hits(offer)
-            retry = key in retries
-            if retry:
-                self._retry_attempts += 1
-            if self._prepare_prefetch(key, offer.keys, offer.tokens, offer.entered):
-                self._continuations[key] = offer.entered
-                if retry:
-                    self._retry_grants += 1
-            else:
-                self._continuations.pop(key, None)
+        for offer in ordered:
+            self._admit_offer(offer)
 
     def _prepare_prefetch(
         self,
@@ -566,30 +566,27 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         ):
             # The demand is independent of this prefetch. Keep its native
             # parent alive until all ranks acknowledge it, even after finish.
-            self._capacity_waiters.pop(key, None)
-            self._arrivals.pop(key, None)
-            self._continuations.pop(key, None)
+            self._stop_waiting(key)
             self._release_resident(key)
             self._refresh_attempt(state)
             state.hbm_hit_tokens = num_computed_tokens
             return 0, False
-        if self._arrivals:
+        # A demand probe must not turn an eligible continuation into a fresh
+        # wait for speculative IO. Resume it after scheduling if HBM was denied.
+        if self._arrivals and not self._continuations:
             self.prepare_waiting()
         if state.prefetch_job_id is not None:
             return None, False
-        if key in self._continuations:
-            self.prepare_waiting()
-            if state.prefetch_job_id is not None:
-                return None, False
         if state.num_preemptions != request.num_preemptions:
-            self._capacity_waiters.pop(key, None)
+            if state.num_preemptions is not None:
+                self._stop_waiting(key)
             self._release_resident(key)
         self._refresh_attempt(state)
         # Only the demand probe knows the engine's actual HBM prefix. A
         # speculative L1 hit may have been evicted while waiting for a slot.
         hits, lower = self._match(state, num_computed_tokens)
         if key in self._resident_windows:
-            if lower and key not in self._capacity_waiters:
+            if lower and key not in self._continuations:
                 if self._prepare_prefetch(key, lower, hits, self._resident_since[key]):
                     return None, False
                 if key not in self._capacity_waiters:
@@ -604,7 +601,10 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # A probe may be followed by a failed HBM allocation. Only a committed
         # demand path supersedes the speculative opportunity.
         super().update_state_after_alloc(request, num_external_tokens)
-        self._capacity_waiters.pop(str(request.request_id), None)
+        key = str(request.request_id)
+        self._stop_waiting(key)
+        if not num_external_tokens:
+            self._release_resident(key)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -629,14 +629,17 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
 
     def has_pending_push_work(self) -> bool:
         # An empty compute step can still carry newly prepared prefetch jobs.
-        return bool(self._arrivals or self._continuations) or super().has_pending_push_work()
+        # Waiting for credit alone cannot make progress on empty model steps.
+        return (
+            bool(self._arrivals)
+            or len(self._continuations) > len(self._capacity_waiters)
+            or super().has_pending_push_work()
+        )
 
     def request_finished(self, request_id: str) -> None:
         self._release_resident(str(request_id))
         self._prefetch_ends.pop(str(request_id), None)
-        self._arrivals.pop(str(request_id), None)
-        self._continuations.pop(str(request_id), None)
-        self._capacity_waiters.pop(str(request_id), None)
+        self._stop_waiting(str(request_id))
         state = self._request_states.get(str(request_id))
         unsent = self._undispatched_prefetch_jobs.get(
             state.prefetch_job_id if state is not None else None
@@ -651,6 +654,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
 
     def shutdown(self) -> None:
         self._capacity_waiters.clear()
+        self._continuations.clear()
+        self._arrivals.clear()
         logger.info(
             "Early capacity retries: deferred=%d attempted=%d granted=%d",
             self._deferrals,

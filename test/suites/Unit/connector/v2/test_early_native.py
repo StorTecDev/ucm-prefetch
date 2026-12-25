@@ -507,3 +507,130 @@ def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwi
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()
+
+
+def test_native_retry_signal_prefetch_to_pin(tmp_path):
+    from unittest.mock import Mock
+
+    import torch
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.request import Request
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    from ucm.integration.vllm.v2.early_adapter import _select_components
+    from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
+
+    scheduler = _make_scheduler(tmp_path, mixed=False, prefetch=True, single_slot=True)
+    engine = scheduler.connector.connector_scheduler
+    ctx = scheduler.connector.context
+    layout = scheduler.kv_cache_config
+    group = layout.kv_cache_groups[0]
+    size = 2 * group.kv_cache_spec.page_size_bytes
+    init_none_hash(sha256)
+
+    def reader(name, token):
+        params = SamplingParams(max_tokens=1)
+        params.update_from_generation_config({}, 2)
+        return Request(
+            request_id=name,
+            prompt_token_ids=[token] * 17,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+
+    first, other = reader("first", 7), reader("other", 9)
+    keys = tuple(
+        make_ucm_chunk_ids(engine._chunk_hasher(req)[:1], group_id=0)[0]
+        for req in (first, other)
+    )
+    _seed_lower_tier(ctx, keys, size)
+    tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
+    _, worker_cls = _select_components(ctx, None, "fail")
+    worker = worker_cls(
+        replace(ctx, rank=ParallelRank(), role=KVConnectorRole.WORKER, worker_rank=0),
+        layout,
+        num_hidden_layers=2,
+    )
+    try:
+        worker.register_kv_caches(tensors)
+        engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
+        assert engine._prefetch_budget == 1
+        empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
+        engine.on_new_request(first)
+        meta = engine.build_connector_meta(empty)
+        assert meta.requests["first"].prefetch_job.ucm_keys == keys[:1]
+        engine.on_new_request(other)
+        engine.prepare_waiting()
+        assert list(engine._capacity_waiters) == ["other"]
+        _complete_step(worker, engine, group, meta)
+        assert engine._resident_windows["first"] == keys[:1]
+        engine.update_state_after_alloc(first, 16)
+        engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
+        assert not engine.build_connector_meta(empty).requests
+        engine._lookup_hit_tokens.assert_not_called()
+        engine.request_finished("first")
+        retry = engine.build_connector_meta(empty)
+        assert retry.requests["other"].prefetch_job.ucm_keys == keys[1:]
+        _complete_step(worker, engine, group, retry)
+        engine.request_finished("other")
+        assert not engine._pending_jobs and not engine._protected_count
+    finally:
+        worker.shutdown()
+        scheduler.connector.shutdown()
+
+
+def test_native_retry_signal_physical_recovery_without_credit_change(tmp_path):
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation, RequestState
+    from ucm.integration.vllm.v2.early_prefetch import _Offer
+    from ucm.integration.vllm.v2.runtime import ParallelRank, UCMStorageHandshake
+    from ucm.integration.vllm.v2.store_client import StoreWorkerClient
+
+    scheduler = _make_scheduler(tmp_path, mixed=False, prefetch=True)
+    engine = scheduler.connector.connector_scheduler
+    ctx = scheduler.connector.context
+    cfg = ctx.launch_config.get("store_config", ctx.launch_config)
+    cfg["cache_prefetch_window_ratio"] = 1.0
+    cfg["cache_load_exclusive_buffer_number"] = 2
+    size = 128 << 20
+    runtime = dict(ctx.store_runtime(size), llm_role="worker")
+    worker = StoreWorkerClient(ctx.launch_config, runtime)
+    try:
+        handshake = UCMStorageHandshake(
+            rank=ParallelRank(),
+            cache_block_size=size,
+            shards_by_group=((0, ((0, 0),)),),
+        )
+        engine.set_xfer_handshake_metadata({0: handshake})
+        store = engine._store_scheduler
+        keys = tuple(i.to_bytes(16, "big") for i in range(7))
+        # Six real write windows leave only the two demand-exclusive slots.
+        assert store.prepare_dump(keys[:6]) == bytes([1]) * 6
+        job = engine._track_prepared_job(
+            engine._allocate_job_id(), JobOperation.DUMP, None, keys[:6]
+        )
+        engine._request_states["other"] = RequestState(
+            SimpleNamespace(num_preemptions=0, skip_reading_external_kv=False)
+        )
+        assert not engine._prepare_prefetch("other", keys[6:], 16, 1.0)
+        assert not engine._protected_count and not engine._retry_available()
+        generation = engine._capacity_generation
+        parent = engine._pending_jobs[job.job_id]
+        parent.failed = True
+        parent.completed_ranks.add(ParallelRank())
+        engine._complete_ready_jobs()
+        assert engine._capacity_generation == generation
+        assert engine._retry_available()
+        engine._offer = lambda key, entered: _Offer(key, entered, 16, keys[6:], keys[6:])
+        engine.prepare_waiting(retry_capacity=True)
+        assert engine._reserved_prefetch == set(keys[6:])
+        assert engine._retry_grants == 1
+        engine.request_finished("other")
+        assert not engine._pending_jobs and not engine._protected_count
+    finally:
+        worker.close()
+        scheduler.connector.shutdown()

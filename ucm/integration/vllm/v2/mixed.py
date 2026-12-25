@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar
 
@@ -79,6 +80,12 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
         self.budget = None
         for key in tuple(self._reservations):
             self._withdraw(key)
+
+    def _other_windows(self) -> Iterator[tuple[bytes, ...]]:
+        yield from super()._other_windows()
+        # Tentative mixed windows have pins before V2 creates parent jobs.
+        for reservation in self._reservations.values():
+            yield reservation.keys
 
     def _withdraw(self, key: str) -> None:
         reservation = self._reservations.pop(key, None)

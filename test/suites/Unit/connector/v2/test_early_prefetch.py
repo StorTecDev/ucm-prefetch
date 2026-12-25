@@ -1521,3 +1521,175 @@ def test_backfill_matches_unique_native_headroom_with_shared_credit():
                 assert not engine._reserved_prefetch
     engine._release_resident("shared")
     assert not engine._protected_count
+
+
+def _retry_engine(budget, ranks=1):
+    engine = scheduler(ranks=ranks)
+    engine._cache_windows = True
+    engine._prefetch_budget = budget
+    engine._store_scheduler.lookup_on_prefix.return_value = (0, True)
+    engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
+    return engine
+
+
+@pytest.mark.parametrize("budget", [1000, 1001])
+def test_retry_signal_equal_repin_does_not_probe_unrelated_waiter(budget):
+    engine = _retry_engine(budget, ranks=4)
+    store = engine._store_scheduler
+    owner = request("owner", 1000)
+    engine.on_new_request(owner)
+    job = dispatch(engine).requests["owner"].prefetch_job
+    engine.on_new_request(request("wait", 1))
+    store.prepare_prefetch.side_effect = lambda keys: ()
+    assert not dispatch(engine).requests
+    assert list(engine._capacity_waiters) == ["wait"]
+    generation = engine._capacity_generation
+    age = engine._continuations["wait"]
+    assert store.prepare_prefetch.call_count == (1 if budget == 1000 else 2)
+    store.prepare_prefetch.reset_mock()
+    store.lookup_on_prefix.side_effect = lambda keys: (
+        len(keys) - 1, keys[0] == b"wait:0"
+    )
+    engine._lookup_hit_tokens.reset_mock()
+    for rank in (0, 0, 1, 2, 3):
+        complete(engine, job, rank)
+        assert engine._protected_count == 1000
+    assert engine._resident_windows["owner"] == job.ucm_keys
+    engine.update_state_after_alloc(owner, 128000)
+    for _ in range(3):
+        assert not dispatch(engine).requests
+    engine._lookup_hit_tokens.assert_not_called()
+    store.prepare_prefetch.assert_not_called()
+    assert engine._capacity_generation == generation
+    assert engine._continuations["wait"] == age
+    load = engine._prepare_load_plan("owner", _load_plan(job.ucm_keys)).prepared_job
+    for rank in (2, 1, 3):
+        complete(engine, load, rank)
+        assert not dispatch(engine).requests
+    engine._lookup_hit_tokens.assert_not_called()
+    assert engine._protected_count == 1000
+    store.prepare_prefetch.side_effect = lambda keys: keys
+    complete(engine, load, 0)
+    assert not engine._protected_count
+    retry = dispatch(engine).requests["wait"].prefetch_job
+    assert retry.ucm_keys == (b"wait:0",)
+    assert engine._continuations["wait"] == age
+    store.prepare_prefetch.assert_called_once_with((b"wait:0",))
+
+
+def test_retry_signal_budget_consumed_in_same_pass():
+    engine = _retry_engine(1)
+    for name in ("active", "first", "last"):
+        engine.on_new_request(request(name, 1))
+        engine.prepare_waiting()
+    assert list(engine._capacity_waiters) == ["first", "last"]
+    engine.request_finished("active")
+    engine._lookup_hit_tokens.reset_mock()
+    engine.prepare_waiting(retry_capacity=True)
+    assert engine._lookup_hit_tokens.call_count == 1
+    assert list(engine._capacity_waiters) == ["last"]
+    assert not engine._retry_available()
+    engine.request_finished("first")
+    assert list(dispatch(engine).requests) == ["last"]
+
+
+def test_retry_signal_shared_publication_can_bypass_unrelated_sleeper():
+    engine = _retry_engine(1)
+    engine.on_new_request(request("producer", 1))
+    job = dispatch(engine).requests["producer"].prefetch_job
+    engine.on_new_request(request("unrelated", 1))
+    engine.prepare_waiting()
+    engine._chunk_hasher = lambda _: job.ucm_keys
+    engine.on_new_request(request("shared", 1))
+    engine.prepare_waiting()
+    assert list(engine._capacity_waiters) == ["unrelated", "shared"]
+    store = engine._store_scheduler
+    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    complete(engine, job)
+    engine.update_state_after_alloc(engine._request_states["producer"].request, 128)
+    engine._lookup_hit_tokens.reset_mock()
+    assert not dispatch(engine).requests
+    assert engine._lookup_hit_tokens.call_count == 1
+    assert engine._resident_windows["shared"] == job.ucm_keys
+    assert engine._protected_count == 1
+    assert "unrelated" in engine._capacity_waiters
+    engine.request_finished("producer")
+    assert not dispatch(engine).requests
+    assert engine._lookup_hit_tokens.call_count == 1
+    assert store.prepare_prefetch.call_count == 1
+
+
+def test_retry_signal_native_release_only_after_last_shared_reference():
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
+
+    engine = _retry_engine(2)
+    store = engine._store_scheduler
+    readers = [
+        engine._track_prepared_job(
+            engine._allocate_job_id(), JobOperation.LOAD, None, (b"demand",)
+        )
+        for _ in range(2)
+    ]
+    engine.on_new_request(request("waiting", 1))
+    store.prepare_prefetch.side_effect = [(), (b"waiting:0",)]
+    assert not dispatch(engine).requests
+    complete(engine, readers[0])
+    assert not dispatch(engine).requests
+    assert engine._lookup_hit_tokens.call_count == 1
+    assert store.prepare_prefetch.call_count == 1
+    complete(engine, readers[1])
+    assert list(dispatch(engine).requests) == ["waiting"]
+    assert store.prepare_prefetch.call_count == 2
+
+
+@pytest.mark.parametrize("operation", ["LOAD", "DUMP", "OFFLOAD"])
+def test_retry_signal_physical_wake_only_for_store_refusal(operation):
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
+
+    engine = _retry_engine(3)
+    store = engine._store_scheduler
+    job = engine._track_prepared_job(
+        engine._allocate_job_id(), JobOperation[operation], None, (b"other",)
+    )
+    engine.on_new_request(request("producer", 1))
+    engine.prepare_waiting()
+    engine.on_new_request(request("store", 1))
+    store.prepare_prefetch.side_effect = lambda keys: ()
+    engine.prepare_waiting()
+    engine._chunk_hasher = lambda _: (b"producer:0",)
+    engine.on_new_request(request("shared", 1))
+    engine.prepare_waiting()
+    assert list(engine._capacity_waiters) == ["store", "shared"]
+    engine._lookup_hit_tokens.reset_mock()
+    store.prepare_prefetch.reset_mock()
+    complete(engine, job)
+    for _ in range(5):
+        engine.prepare_waiting(retry_capacity=True)
+    assert engine._lookup_hit_tokens.call_count == 1
+    store.prepare_prefetch.assert_called_once_with((b"store:0",))
+
+
+def test_retry_signal_ignores_replaced_slot_and_rechecks_before_probe():
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
+
+    engine = _retry_engine(4)
+    store = engine._store_scheduler
+
+    def hold(block):
+        return engine._track_prepared_job(
+            engine._allocate_job_id(), JobOperation.LOAD, None, (block,)
+        )
+
+    first = hold(b"first")
+    engine.on_new_request(request("waiting", 1))
+    store.prepare_prefetch.side_effect = [(), (b"waiting:0",)]
+    assert not dispatch(engine).requests
+    second = hold(b"second")
+    complete(engine, first)
+    assert not dispatch(engine).requests
+    complete(engine, second)
+    third = hold(b"third")
+    assert not dispatch(engine).requests
+    assert engine._lookup_hit_tokens.call_count == 1
+    complete(engine, third)
+    assert list(dispatch(engine).requests) == ["waiting"]

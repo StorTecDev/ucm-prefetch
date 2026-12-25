@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 from ucm.logger import init_logger
 
-from .connector_scheduler import JobOperation, RequestState, UCMConnectorScheduler
+from .connector_scheduler import (
+    JobOperation,
+    PendingJob,
+    RequestState,
+    UCMConnectorScheduler,
+)
 from .dispatch_planner import _build_shard_plans
 from .early_lookup import PrefixObserver, scoring_keys
 from .kv_cache_spec import RestorePolicy
@@ -53,6 +58,8 @@ class _Offer:
 class _CapacityWaiter:
     generation: int
     preemptions: int
+    producer_keys: tuple[bytes, ...]
+    store_pins: int | None
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._continuations: dict[str, float] = {}
         self._capacity_waiters: OrderedDict[str, _CapacityWaiter] = OrderedDict()
         self._capacity_generation = 0
+        self._shared_retries: set[str] = set()
+        self._store_retries: set[str] = set()
         self._retry_enabled = self.context.use_prefetch
         self._deferrals = 0
         self._retry_attempts = 0
@@ -272,9 +281,42 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         resident = tuple(block for block in offer.keys if block not in lower)
         self._pin_confirmed(offer.request_id, offer.entered, resident)
 
+    def _has_credit(self) -> bool:
+        return not self._cache_windows or self._protected_count < self._prefetch_budget
+
+    def _other_windows(self) -> Iterator[tuple[bytes, ...]]:
+        for job in self._pending_jobs.values():
+            if job.operation is not JobOperation.PREFETCH:
+                yield job.prepared_job.ucm_keys
+
+    def _observed_pins(self) -> int:
+        """Count visible slot owners for retry hints, never for admission."""
+        # The Store counts a joined slot once. LOAD may also carry a logical
+        # credit. Only inspect these windows on a native refusal or release.
+        extra = {
+            block for window in self._other_windows() for block in window
+            if block not in self._protection_counts
+        }
+        return self._protected_count + len(extra)
+
+    def _store_released(self) -> None:
+        if not self._cache_windows:
+            self._capacity_generation += 1
+            return
+        if not self._has_credit():
+            return
+        pins = None
+        for key, waiter in self._capacity_waiters.items():
+            if waiter.store_pins is None:
+                continue
+            if pins is None:
+                pins = self._observed_pins()
+            if pins < waiter.store_pins:
+                self._store_retries.add(key)
+
     def _finish_unused_load(self, keys: tuple[bytes, ...]) -> None:
         self._store_scheduler.finish_load(keys, False)
-        self._capacity_generation += 1
+        self._store_released()
 
     def _release_resident(self, key: str) -> None:
         self._resident_since.pop(key, None)
@@ -437,42 +479,68 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # alone (including a duplicate receipt) does not imply available space.
         completed = [
             job for job in self._pending_jobs.values()
-            if job.operation is JobOperation.PREFETCH
-            and job.completed_ranks == self._expected_worker_ranks
+            if job.completed_ranks == self._expected_worker_ranks
         ]
-        pending = len(self._pending_jobs)
+        if not completed:
+            return
+        before = self._protected_count
         try:
             super()._complete_ready_jobs()
         finally:
-            # V2 removes a parent only after FinishLoad returns. An exception
-            # closing another parent must not strand credits already released.
-            if len(self._pending_jobs) < pending:
-                for job_id in tuple(self._load_credits):
-                    if job_id not in self._pending_jobs:
-                        self._drop_protection(self._load_credits.pop(job_id))
-                for job in completed:
-                    if job.prepared_job.job_id not in self._pending_jobs:
-                        self._forget_prefetch(job.prepared_job.ucm_keys)
-                        self._retire_part(job.request_id, job.prepared_job.job_id)
-                self._capacity_generation += 1
-        for job in completed:
-            key = job.request_id
-            state = self._request_states.get(key)
-            if job.failed or (state is not None and state.prefetch_failed):
-                self._stop_waiting(key)
-                self._release_resident(key)
-                continue
-            if not self._cache_windows or not self._prefetch_budget:
-                continue
-            entered = self._continuations.get(key, self._resident_since.get(key))
-            if (
-                entered is not None
-                and state is not None
-                and not state.finished
-                and state.num_preemptions == state.request.num_preemptions
-                and not state.request.skip_reading_external_kv
-            ):
-                self._pin_confirmed(key, entered, job.prepared_job.ucm_keys)
+            # A later Finish may throw. Only retire parents already removed by
+            # V2 and keep the rest charged until their own Finish succeeds.
+            closed = [
+                job for job in completed
+                if job.prepared_job.job_id not in self._pending_jobs
+            ]
+            for job in closed:
+                job_id = job.prepared_job.job_id
+                if job.operation is JobOperation.PREFETCH:
+                    self._forget_prefetch(job.prepared_job.ucm_keys)
+                    self._retire_part(job.request_id, job_id)
+                elif job_id in self._load_credits:
+                    self._drop_protection(self._load_credits.pop(job_id))
+            try:
+                for job in closed:
+                    if job.operation is JobOperation.PREFETCH:
+                        self._repin_prefetch(job)
+            finally:
+                # A completed prefetch normally becomes a resident reference.
+                # There is no reusable credit during that ownership transfer.
+                if self._protected_count < before:
+                    self._capacity_generation += 1
+                elif closed and (
+                    not self._cache_windows
+                    or any(job.operation is not JobOperation.PREFETCH for job in closed)
+                ):
+                    self._store_released()
+
+    def _repin_prefetch(self, job: PendingJob) -> None:
+        key = job.request_id
+        state = self._request_states.get(key)
+        if job.failed or (state is not None and state.prefetch_failed):
+            self._stop_waiting(key)
+            self._release_resident(key)
+            return
+        if not self._cache_windows or not self._prefetch_budget:
+            return
+        entered = self._continuations.get(key, self._resident_since.get(key))
+        if (
+            entered is not None
+            and state is not None
+            and not state.finished
+            and state.num_preemptions == state.request.num_preemptions
+            and not state.request.skip_reading_external_kv
+        ):
+            start = len(self._resident_windows.get(key, ()))
+            self._pin_confirmed(key, entered, job.prepared_job.ucm_keys)
+            if self._capacity_waiters:
+                published = set(self._resident_windows.get(key, ())[start:])
+                if published:
+                    self._shared_retries.update(
+                        other for other, waiter in self._capacity_waiters.items()
+                        if not published.isdisjoint(waiter.producer_keys)
+                    )
 
     def _retire_part(self, key: str, job_id: int) -> None:
         parts = self._prefetch_parts.get(key)
@@ -495,39 +563,57 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _stop_waiting(self, key: str) -> None:
         self._arrivals.pop(key, None)
         self._continuations.pop(key, None)
-        self._capacity_waiters.pop(key, None)
+        self._remove_waiter(key)
 
-    def _defer(self, key: str, entered: float) -> None:
-        # The retry record owns no storage. Keep separately bounded resident
-        # holds across a refusal, including earlier partial IO.
+    def _remove_waiter(self, key: str) -> None:
+        self._capacity_waiters.pop(key, None)
+        self._shared_retries.discard(key)
+        self._store_retries.discard(key)
+
+    def _defer(
+        self,
+        key: str,
+        entered: float,
+        keys: tuple[bytes, ...] = (),
+        *,
+        refused: bool = False,
+    ) -> None:
         self._deferrals += 1
         self._continuations.setdefault(key, entered)
+        self._remove_waiter(key)
         self._capacity_waiters[key] = _CapacityWaiter(
-            self._capacity_generation, self._request_states[key].request.num_preemptions
+            self._capacity_generation,
+            self._request_states[key].request.num_preemptions,
+            tuple(k for k in keys if k in self._reserved_prefetch),
+            self._observed_pins() if refused and self._cache_windows else None,
         )
 
+    def _can_retry(self, key: str, waiter: _CapacityWaiter) -> bool:
+        if key in self._shared_retries:
+            return True
+        if not self._has_credit():
+            return False
+        if waiter.generation != self._capacity_generation:
+            return True
+        if key in self._store_retries:
+            # Earlier turns can have spent the released slot in this same pass.
+            if waiter.store_pins is not None and self._observed_pins() < waiter.store_pins:
+                return True
+            self._store_retries.discard(key)
+        return False
+
     def _take_retries(self) -> set[str]:
-        # A single release can wake a long queue. Limit fresh Store lookups per
-        # model step and rotate refused requests behind older opportunities.
-        retries = set()
-        for _ in range(_MAX_RETRIES_PER_STEP):
-            if not self._retry_available():
-                break
-            key, waiter = self._capacity_waiters.popitem(last=False)
-            state = self._request_states.get(key)
-            if (
-                state is None
-                or state.finished
-                or state.prefetch_failed
-                or state.prefetch_job_id is not None
-                or state.request.num_preemptions != waiter.preemptions
-                or state.request.skip_reading_external_kv
-            ):
-                self._continuations.pop(key, None)
-                self._release_resident(key)
-                continue
-            retries.add(key)
-        return retries
+        if not self._retry_available():
+            return set()
+        # A key-specific publication may bypass a sleeping queue head.
+        eligible = (
+            key for key, waiter in self._capacity_waiters.items()
+            if key in self._shared_retries or (
+                self._has_credit()
+                and (key in self._store_retries or waiter.generation != self._capacity_generation)
+            )
+        )
+        return set(islice(eligible, _MAX_RETRIES_PER_STEP))
 
     def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
         key = offer.request_id
@@ -542,7 +628,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
 
     def _retry_available(self) -> bool:
         oldest = next(iter(self._capacity_waiters.values()), None)
-        return oldest is not None and oldest.generation != self._capacity_generation
+        return bool(self._shared_retries) or (
+            self._has_credit()
+            and (
+                bool(self._store_retries)
+                or (oldest is not None and oldest.generation != self._capacity_generation)
+            )
+        )
 
     def _has_resumable_turn(self) -> bool:
         return self._retry_available() or any(
@@ -560,8 +652,23 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         retries = self._take_retries() if retry_capacity else set()
         # Finish each eligible handoff before a new lookup can pin that room.
         for key, entered in tuple(self._continuations.items()):
-            if key in self._capacity_waiters:
-                continue
+            waiter = self._capacity_waiters.get(key)
+            if waiter is not None:
+                if key not in retries or not self._can_retry(key, waiter):
+                    continue
+                self._remove_waiter(key)
+                state = self._request_states.get(key)
+                if (
+                    state is None
+                    or state.finished
+                    or state.prefetch_failed
+                    or state.prefetch_job_id is not None
+                    or state.request.num_preemptions != waiter.preemptions
+                    or state.request.skip_reading_external_kv
+                ):
+                    self._continuations.pop(key, None)
+                    self._release_resident(key)
+                    continue
             if self._request_states[key].prefetch_job_id is not None:
                 continue
             offer = self._offer(key, entered)
@@ -590,7 +697,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if not self.context.use_prefetch:
             return False
         jobs = []
+        attempted = False
         for candidates in self._prefetch_windows(prefetch_keys):
+            attempted = True
             try:
                 accepted = self._store_scheduler.prepare_prefetch(candidates)
             except Exception as exc:
@@ -620,7 +729,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
 
         if not jobs:
             if self._retry_enabled and entered is not None:
-                self._defer(request_id, entered)
+                self._defer(request_id, entered, prefetch_keys, refused=attempted)
             return False
 
         self._request_states[request_id].prefetch_job_id = jobs[0].job_id
@@ -778,15 +887,19 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return
         # Before dispatch each V2 cancellation closes one Prepare. Sent
         # windows must instead stay on the all-rank completion path.
+        before = self._protected_count
         while state.prefetch_job_id in self._undispatched_prefetch_jobs:
             job_id = state.prefetch_job_id
             job = self._undispatched_prefetch_jobs[job_id]
             super().request_finished(request_id)
             self._forget_prefetch(job.prepared_job.ucm_keys)
             self._retire_part(str(request_id), job_id)
-        self._capacity_generation += 1
+        if not self._cache_windows or self._protected_count < before:
+            self._capacity_generation += 1
 
     def shutdown(self) -> None:
+        self._shared_retries.clear()
+        self._store_retries.clear()
         self._capacity_waiters.clear()
         self._continuations.clear()
         self._arrivals.clear()

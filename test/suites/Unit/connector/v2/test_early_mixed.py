@@ -128,15 +128,19 @@ def test_strict_trigger_then_fill_without_partial_new_chunks():
     assert not budget.fits(0)
 
 
-def test_mixed_demand_joins_once_and_completion_is_independent():
+@pytest.mark.parametrize("load_first", [False, True])
+def test_mixed_demand_joins_once_and_completion_is_independent(load_first):
     from ucm.integration.vllm.v2.mixed import MixedRequestMetadata
     from ucm.integration.vllm.v2.protocol import JobResult, UCMWorkerMetadata
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     engine = make_engine()
+    engine._cache_windows = True
+    engine._prefetch_budget = 4
     req = candidate(engine)
     begin(engine)
     assert engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert not engine._load_credits
     engine.update_state_after_alloc(req, 256)
     req.num_computed_tokens = 256
     metadata = engine.build_connector_meta(output(a=64)).requests["a"]
@@ -151,7 +155,10 @@ def test_mixed_demand_joins_once_and_completion_is_independent():
     assert set(job.ucm_keys) == set(metadata.prefetch_job.ucm_keys)
     assert job.ucm_keys != metadata.prefetch_job.ucm_keys
     engine.request_finished("a")
-    for last, current in enumerate((metadata.prefetch_job, job)):
+    assert set(engine._load_credits[job.job_id]) == set(job.ucm_keys)
+    assert engine._protected_count == 4
+    jobs = (metadata.prefetch_job, job)
+    for last, current in enumerate(reversed(jobs) if load_first else jobs):
         engine.update_connector_output(
             NS(
                 kv_connector_worker_meta=UCMWorkerMetadata(
@@ -160,6 +167,9 @@ def test_mixed_demand_joins_once_and_completion_is_independent():
             )
         )
         assert ("a" in engine._request_states) == (not last)
+        assert engine._protected_count == (0 if last else 4)
+        assert bool(engine._load_credits) == (not last and not load_first)
+        assert bool(engine._window_keys((b"new",), prefetch=True)) == bool(last)
     store.finish_load.assert_called_once_with(job.ucm_keys, True)
     store.finish_prefetch.assert_called_once_with(metadata.prefetch_job.ucm_keys, True)
 

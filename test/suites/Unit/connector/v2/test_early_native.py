@@ -361,7 +361,14 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert (entry.prefetch_job is not None) is prefetch
         assert isinstance(entry, MixedRequestMetadata) is (mixed and admitted)
         assert bool(entry.load_plans) is admitted
+        if mixed and admitted:
+            job = entry.load_plans[0].prepared_job
+            assert set(engine._load_credits[job.job_id]) == set(keys)
+            assert engine._protected_count == len(keys)
         _complete_step(worker, engine, group, meta)
+        if mixed and admitted:
+            assert not engine._load_credits
+            assert not engine._protected_count
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
         if not normal and prefetch:
             # An async prefetch may be the only work in the first step.

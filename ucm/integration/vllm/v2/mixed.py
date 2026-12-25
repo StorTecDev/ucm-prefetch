@@ -202,10 +202,10 @@ class MixedConnectorScheduler(EarlyConnectorScheduler):
             request = metadata.requests[key]
             job = request.load_plans[0].prepared_job
             self._track_prepared_job(job.job_id, JobOperation.LOAD, key, job.ucm_keys)
-            del self._reservations[key]
-            # The tracked demand now protects every shard, even if the
-            # independent speculative operation still needs worker receipts.
-            self._release_resident(key)
+            # Charge only committed demand. Either side of this join can
+            # finish first, so both parents must keep their own logical hold.
+            reservation = self._reservations.pop(key)
+            self._handoff_load_credit(key, job, prefetch_id=reservation.prefetch_id)
             self._continuations.pop(key, None)
             metadata.requests[key] = MixedRequestMetadata(**vars(request))
         if admitted:

@@ -452,6 +452,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         oldest = next(iter(self._capacity_waiters.values()), None)
         return oldest is not None and oldest.generation != self._capacity_generation
 
+    def _has_resumable_turn(self) -> bool:
+        return self._retry_available() or any(
+            key not in self._capacity_waiters
+            and self._request_states[key].prefetch_job_id is None
+            for key in self._continuations
+        )
+
     def prepare_waiting(self, *, retry_capacity: bool = False) -> None:
         """Resume eligible turns before admitting a fresh HRRN round."""
         if not retry_capacity and self._retry_available():
@@ -579,11 +586,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return 0, False
         # A demand probe must not turn an eligible continuation into a fresh
         # wait for speculative IO. Resume it after scheduling if HBM was denied.
-        if self._arrivals and not any(
-            older not in self._capacity_waiters
-            and self._request_states[older].prefetch_job_id is None
-            for older in self._continuations
-        ):
+        if self._arrivals and not self._has_resumable_turn():
             self.prepare_waiting()
         if state.prefetch_job_id is not None:
             return None, False
@@ -599,7 +602,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         hits, lower = self._match(state, num_computed_tokens)
         if key in self._resident_windows:
             if lower and key not in self._continuations:
-                if self._prepare_prefetch(key, lower, hits, self._resident_since[key]):
+                entered = self._resident_since[key]
+                if self._has_resumable_turn():
+                    # A newly discovered suffix must not jump the queue. A
+                    # successful demand allocation will withdraw this turn.
+                    self._continuations[key] = entered
+                    return hits, False
+                if self._prepare_prefetch(key, lower, hits, entered):
                     return None, False
                 if key not in self._capacity_waiters:
                     self._release_resident(key)

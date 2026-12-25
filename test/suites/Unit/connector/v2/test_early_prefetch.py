@@ -1093,3 +1093,37 @@ def test_probe_cannot_spend_credit_released_to_a_frozen_waiter():
     engine.update_state_after_alloc(fresh, 128)
     assert list(dispatch(engine).requests) == ["waiting"]
     assert engine._reserved_prefetch == {b"waiting:0"}
+
+
+def test_new_lower_suffix_obeys_frozen_order_without_blocking_demand():
+    engine, warm = _resident_request(capacity=4)
+    engine._cache_windows = True
+    store = engine._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    reader = request("reader", 2)
+    engine._lookup_hit_tokens.return_value = (128, ())
+    engine.on_new_request(reader)
+    engine.prepare_waiting()
+    assert len(engine._resident_windows["reader"]) == 1
+
+    engine._lookup_hit_tokens.side_effect = lambda hashes, *_: (len(hashes) * 128, hashes)
+    engine.on_new_request(request("active", 1))
+    engine.prepare_waiting()
+    engine.on_new_request(request("waiting", 1))
+    engine.prepare_waiting()
+    engine.request_finished("active")
+    assert engine.get_num_new_matched_tokens(reader, 0) == (256, False)
+    assert list(engine._continuations) == ["waiting", "reader"]
+    assert not engine._reserved_prefetch
+
+    retry = dispatch(engine).requests
+    assert list(retry) == ["waiting"]
+    assert engine._reserved_prefetch == {b"waiting:0"}
+    assert engine.get_num_new_matched_tokens(reader, 0) == (256, False)
+    engine.update_state_after_alloc(reader, 256)
+    assert "reader" not in engine._continuations
+    engine.request_finished("reader")
+    engine.request_finished(warm.request_id)
+    complete(engine, retry["waiting"].prefetch_job, success=False)
+    assert not engine._reserved_prefetch
+    assert not engine._resident_holders

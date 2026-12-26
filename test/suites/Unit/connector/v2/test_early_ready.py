@@ -219,3 +219,18 @@ def test_queued_hbm_and_resident_hits_require_no_ssd():
     assert h.engine.get_num_new_matched_tokens(b, 0) == (0, False)
     assert h.engine.get_num_new_matched_tokens(b, 256) == (0, False)
     h.store.prepare_prefetch.assert_not_called()
+
+
+def test_queued_capacity_stall_counts_partial_hbm_chunk_once():
+    h = Harness(budget=1)
+    req = h.add("r", 2)
+    h.local.return_value = 64
+    first = h.dispatch()["r"].prefetch_job
+    h.complete(first)
+    h.engine.advance(idle=True)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 64) == (64, False)
+    with pytest.raises(RuntimeError, match="protected prefix"):
+        h.engine._prepare_load_plan("r", NS(all_ucm_keys=(b"outside",)))
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from .connector_scheduler import PendingJob, RequestState
     from .early_prefetch import _Offer
+    from .protocol import UCMDispatchPlan
 
 logger = logging.getLogger(__name__)
 
@@ -75,15 +76,18 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         # The parent has closed the Store windows and retired all parts of
         # this callback. Multiple ranks/parts must cause just one recheck.
         if (
-            state is None or state.finished or key not in self.preparing
-            or key in self._ready or state.prefetch_job_id is not None
+            state is None
+            or state.finished
+            or key not in self.preparing
+            or state.prefetch_job_id is not None
         ):
             return
         end = self._prefetch_ends.get(key)
         if state.prefetch_failed:
             self._publish(key, 0, 0)
         elif (
-            end is not None and state.num_preemptions == state.request.num_preemptions
+            end is not None
+            and state.num_preemptions == state.request.num_preemptions
             and self._covered(state, end)
         ):
             self._stop_waiting(key)
@@ -148,8 +152,10 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         key = offer.request_id
         self._turn.setdefault(key, next(self._sequence))
         super()._admit_offer(offer, retry=retry)
-        if (self._request_states[key].prefetch_job_id is None
-                and key not in self._capacity_waiters):
+        if (
+            self._request_states[key].prefetch_job_id is None
+            and key not in self._capacity_waiters
+        ):
             # Prepare failed before any grant. Preserve V2's recompute path.
             self._release_resident(key)
             self._publish(key, 0, 0)
@@ -167,9 +173,14 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         if self._arrivals or self._completed or self._retry_available():
             self.prepare_waiting(retry_capacity=True)
 
-        if (idle and not self._ready and self._capacity_waiters
-                and not self._pending_jobs and not self._arrivals
-                and not self._retry_available()):
+        if (
+            idle
+            and not self._ready
+            and self._capacity_waiters
+            and not self._pending_jobs
+            and not self._arrivals
+            and not self._retry_available()
+        ):
             # An oversized prefix or mutually pinned partial grants can fill
             # the window with no producer left. Never demand-read missing SSD
             # slots on the compute path. Consume the longest pinned prefix.
@@ -177,12 +188,15 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             state = self._request_states[key]
             local = self._preparation_prefix(state)
             chunk = self.spec.chunk_size
-            end = local
+            limit = max(0, state.num_tokens - self._recompute_tokens) // chunk
+            # A local hit may end inside the first external chunk.
+            end = local // chunk * chunk
             held = set(self._resident_windows.get(key, ()))
-            for block in state.chunk_hashes[local // chunk:]:
+            for block in state.chunk_hashes[local // chunk:limit]:
                 if not held.issuperset(self._lookup_keys((block,), RestorePolicy.FA)):
                     break
                 end += chunk
+            end = max(local, end)
             self._stop_waiting(key)
             logger.warning("READY capacity stall: recompute beyond %d tokens", end)
             self._publish(key, local, end)
@@ -200,7 +214,17 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         # invalidates the external suffix and must never trigger demand IO.
         if num_computed_tokens < prefix.local or request.skip_reading_external_kv:
             return 0, False
-        return max(0, prefix.end - num_computed_tokens), False
+        tokens = prefix.end - num_computed_tokens
+        return (tokens if tokens > self.load_threshold_tokens else 0), False
+
+    def _prepare_load_plan(
+        self, request_id: str, plan: UCMDispatchPlan
+    ) -> UCMDispatchPlan:
+        # A change in the HBM prefix can shorten but never extend the grant.
+        held = self._resident_windows.get(request_id, ())
+        if not set(plan.all_ucm_keys).issubset(held):
+            raise RuntimeError("READY load exceeds its protected prefix")
+        return super()._prepare_load_plan(request_id, plan)
 
     def update_state_after_alloc(self, request: Request, num_external_tokens: int) -> None:
         super().update_state_after_alloc(request, num_external_tokens)

@@ -706,3 +706,52 @@ def test_queued_hbm_covers_external_end_but_not_newly_published_suffix():
     assert h.ready == [req]
     h.complete(job)
     assert h.ready == [req] and not h.engine._protected_count
+
+
+def test_queued_batch_position_accounts_for_running_work_and_ties():
+    from ucm.integration.vllm.v2.ready_batch import BatchBudget
+
+    # Both requests finish together when there is room. One running
+    # prefill leaves space only for the short one in the current step.
+    assert BatchBudget(8, 3, (), True).position([6], 2, 0) == 1
+    assert BatchBudget(8, 3, (5,), True).position([6], 2, 0) == 0
+    assert BatchBudget(8, 1, (5,), True).position([6], 2, 0) == 1
+    assert BatchBudget(8, 3, (5,), True).position([6], 2, 1) == 1
+    assert BatchBudget(8, 3, (), True).position([17], 2, 0) == 0
+
+
+def test_queued_batch_position_matches_step_replay():
+    from ucm.integration.vllm.v2.ready_batch import BatchBudget
+
+    def replay(budget, queue):
+        remaining = list(budget.running) + queue
+        steps = total = 0
+        while remaining:
+            steps += 1
+            available = budget.tokens
+            for _ in range(budget.sequences):
+                if not remaining or not available:
+                    break
+                if not budget.chunked and remaining[0] > available:
+                    break
+                used = min(remaining[0], available)
+                remaining[0] -= used
+                available -= used
+                if remaining[0]:
+                    break
+                if len(remaining) <= len(queue):
+                    total += steps
+                remaining.pop(0)
+        return total
+
+    for running, chunked, slots in product(((), (2,)), (False, True), (1, 3)):
+        budget = BatchBudget(4, slots, running, chunked)
+        for a, b, incoming in product((1, 3, 7) if chunked else (1, 3, 4), repeat=3):
+            order = [a, b]
+            scores = [
+                replay(budget, order[:gap] + [incoming] + order[gap:])
+                for gap in range(3)
+            ]
+            for start in range(3):
+                expected = min(range(start, 3), key=lambda i: (scores[i], -i))
+                assert budget.position(order, incoming, start) == expected

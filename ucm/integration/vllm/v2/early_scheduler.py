@@ -8,6 +8,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from .ready_batch import BatchBudget
 from .ready_connector import ReadyConnectorScheduler
 
 if TYPE_CHECKING:
@@ -45,7 +46,15 @@ class EarlyScheduler(Scheduler):
     def _enqueue_ready(self, request: Request) -> None:
         queue = self.waiting
         assert isinstance(queue, FCFSRequestQueue)
-        self._early.insert_ready(request, queue)
+        # Only current running work is observable. The engine retains
+        # responsibility for actual placement, preemption and future decode.
+        budget = BatchBudget(
+            self.max_num_scheduled_tokens,
+            self.max_num_running_reqs,
+            tuple(max(1, r.num_tokens - r.num_computed_tokens) for r in self.running),
+            self.scheduler_config.enable_chunked_prefill,
+        )
+        self._early.insert_ready(request, queue, budget=budget)
         if not self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.discard(request)
 

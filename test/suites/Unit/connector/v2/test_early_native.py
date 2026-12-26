@@ -393,15 +393,15 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert set(engine._load_credits[job.job_id]) == set(keys)
             assert engine._protected_count == len(keys)
         if queued and not normal:
-            # A 16-token suffix ties the first miss and must stay behind it.
-            # A 48-token suffix has the same position as its unique minimum.
+            # All three prefills fit the 128-token budget. Giving the
+            # candidate an earlier gap cannot save a completion step.
             later = request("later", 16, 3)
             longer = request("longer", 64, 4)
             scheduler.add_request(later)
             scheduler.add_request(longer)
             engine.advance(idle=True)
             assert list(scheduler.waiting) == [later, longer]
-            ready_order = [later, pending, longer]
+            ready_order = [later, longer, pending]
         _complete_step(worker, engine, group, meta)
         if queued:
             assert not engine.preparing
@@ -435,6 +435,9 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             if normal:
                 # Nine completions between model steps must not all spend
                 # the same request's eight available bypasses.
+                # Use a tight per-step budget so shorter requests really
+                # do finish earlier by crossing this multi-step prefill.
+                scheduler.max_num_scheduled_tokens = 16
                 misses = [request(f"miss-{i}", 16, i + 10) for i in range(9)]
                 for miss in misses:
                     scheduler.add_request(miss)

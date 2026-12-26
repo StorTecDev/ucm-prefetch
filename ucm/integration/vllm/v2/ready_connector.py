@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .connector_scheduler import PendingJob, RequestState
     from .early_prefetch import _Offer
     from .protocol import UCMDispatchPlan
+    from .ready_batch import BatchBudget
 
 logger = logging.getLogger(__name__)
 
@@ -206,20 +207,29 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._turn.pop(key, None)
         self._completed.discard(key)
 
-    def ready_position(self, request: Request, waiting: Iterable[Request]) -> int:
-        """Select a gap using only the current READY snapshots."""
-        entries = (self._ready[str(queued.request_id)] for queued in waiting)
-        costs = (
-            entry.remaining_tokens if len(entry.bypasses) < self.max_bypasses else None
-            for entry in entries
+    def ready_position(
+        self, request: Request, waiting: Iterable[Request], *, budget: BatchBudget | None = None
+    ) -> int:
+        """Choose the latest optimal gap without reordering existing requests."""
+        entries = [self._ready[str(queued.request_id)] for queued in waiting]
+        incoming = self._ready[str(request.request_id)].remaining_tokens
+        if budget is None:
+            costs = (
+                entry.remaining_tokens if len(entry.bypasses) < self.max_bypasses else None
+                for entry in entries
+            )
+            return _minimum_mean_ttft_position(costs, incoming)
+        first_gap = max(
+            (i for i, entry in enumerate(entries, 1) if len(entry.bypasses) >= self.max_bypasses),
+            default=0,
         )
-        return _minimum_mean_ttft_position(
-            costs, self._ready[str(request.request_id)].remaining_tokens
-        )
+        return budget.position([entry.remaining_tokens for entry in entries], incoming, first_gap)
 
-    def insert_ready(self, request: Request, waiting: deque[Request]) -> None:
+    def insert_ready(
+        self, request: Request, waiting: deque[Request], *, budget: BatchBudget | None = None
+    ) -> None:
         """Insert at the best legal gap and reserve each actual crossing."""
-        position = self.ready_position(request, waiting)
+        position = self.ready_position(request, waiting, budget=budget)
         crossed = len(waiting) - position
         ticket = self._ready[str(request.request_id)].ticket
         waiting.insert(position, request)

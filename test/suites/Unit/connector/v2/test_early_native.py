@@ -379,17 +379,15 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert set(engine._load_credits[job.job_id]) == set(keys)
             assert engine._protected_count == len(keys)
         if queued and not normal:
-            # A 16-token suffix ties the first miss. A 48-token suffix
-            # belongs between the two misses. Both must affect the next step.
+            # A 16-token suffix ties the first miss and must stay behind it.
+            # A 48-token suffix has the same position as its unique minimum.
             later = request("later", 16, 3)
             longer = request("longer", 64, 4)
             scheduler.add_request(later)
             scheduler.add_request(longer)
             engine.advance(idle=True)
             assert list(scheduler.waiting) == [later, longer]
-            ready_order = (
-                [pending, later, longer] if candidate == 48 else [later, pending, longer]
-            )
+            ready_order = [later, pending, longer]
         _complete_step(worker, engine, group, meta)
         if queued:
             assert not engine.preparing

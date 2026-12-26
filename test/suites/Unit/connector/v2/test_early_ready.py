@@ -84,8 +84,9 @@ def test_queued_mean_ttft_matches_exhaustive_insertion():
     from ucm.integration.vllm.v2.ready_connector import _minimum_mean_ttft_position
 
     assert _minimum_mean_ttft_position([10, 40, 60], 20) == 1
-    assert _minimum_mean_ttft_position([10, 20, 20, 60], 20) == 1
-    assert _minimum_mean_ttft_position([30, 10, 40], 20) == 0
+    assert _minimum_mean_ttft_position([10, 20, 20, 60], 20) == 3
+    assert _minimum_mean_ttft_position([30, 10, 40], 20) == 2
+    assert _minimum_mean_ttft_position([20, 20, 20], 20) == 3
     for length in range(7):
         for waiting in product((1, 3, 8), repeat=length):
             for incoming in (1, 2, 3, 5, 8, 9):
@@ -93,7 +94,8 @@ def test_queued_mean_ttft_matches_exhaustive_insertion():
                     sum(accumulate(waiting[:i] + (incoming,) + waiting[i:]))
                     for i in range(length + 1)
                 ]
-                expected = totals.index(min(totals))
+                best = min(totals)
+                expected = max(i for i, value in enumerate(totals) if value == best)
                 assert _minimum_mean_ttft_position(iter(waiting), incoming) == expected
 
 

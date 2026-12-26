@@ -31,7 +31,7 @@ def _minimum_mean_ttft_position(waiting: Iterable[int], incoming: int) -> int:
         incoming: Estimated service cost of the newly eligible request.
 
     Returns:
-        The first minimum-cost insertion index, independent of readiness time.
+        The minimum-cost insertion index closest to the tail.
     """
     # Elapsed waits and the common divisor cancel. With serial service,
     # crossing one request delays the newcomer by its cost and saves that
@@ -39,7 +39,7 @@ def _minimum_mean_ttft_position(waiting: Iterable[int], incoming: int) -> int:
     delta = best_delta = position = 0
     for index, cost in enumerate(waiting, start=1):
         delta += cost - incoming
-        if delta < best_delta:
+        if delta <= best_delta:
             best_delta = delta
             position = index
     return position

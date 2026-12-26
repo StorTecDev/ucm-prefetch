@@ -59,4 +59,3 @@ class BatchBudget:
                 state = self._append(state, waiting[gap])
                 prefix += state[0]
         return position
-

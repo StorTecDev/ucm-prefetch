@@ -224,6 +224,8 @@ def _complete_step(worker, engine, group, meta):
         (0, 48, False, "queued"),
         (0, 80, False, "queued"),
         (0, 80, False, "expired_hbm"),
+        (0, 80, False, "bypass_expiry"),
+        (0, 80, False, "resident_tail"),
         (32, 80, False, "queued"),
         (0, 80, False, "retry"),
         (0, 80, False, "shared_retry"),
@@ -255,7 +257,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
     mixed = mode == "mixed"
-    queued = mode in ("queued", "expired_hbm")
+    queued = mode in ("queued", "expired_hbm", "bypass_expiry", "resident_tail")
     retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
     scheduler = _make_scheduler(
@@ -264,7 +266,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         prefetch=None if mode == "early" else prefetch,
         layerwise=not mode.startswith("bulk"),
         early=mode != "standard",
-        single_slot=retry_capacity,
+        single_slot=retry_capacity or mode == "resident_tail",
         queued=queued,
     )
     layout = scheduler.kv_cache_config
@@ -321,6 +323,19 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
         if retry_capacity:
             engine.on_new_request(producer)
+        if mode == "resident_tail":
+            from ucm.integration.vllm.v2.store_client import PreparedJob
+
+            # A resident suffix must not consume the sole protection slot
+            # needed to fetch the missing head of a contiguous prefix.
+            store = engine._store_scheduler
+            tail = store.prepare_prefetch(keys[1:])
+            assert tuple(tail) == keys[1:]
+            io = worker._store_worker
+            io.wait(io.prefetch(PreparedJob(100, tail)))
+            store.finish_prefetch(tail, True)
+            assert store.lookup_on_prefix(keys[1:]) == (0, False)
+            assert store.lookup_on_prefix(keys[:1]) == (0, True)
         scheduler.add_request(pending)
         if mode == "expired_hbm":
             # Only the speculative probe sees the cached predecessor. Actual
@@ -388,6 +403,33 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert (entry.prefetch_job is not None) is prefetch
         assert isinstance(entry, MixedRequestMetadata) is (mixed and admitted)
         assert bool(entry.load_plans) is admitted
+        if mode == "resident_tail":
+            assert engine._completion_limit == 1
+            assert entry.prefetch_job.ucm_keys == keys[:1]
+            assert engine._protected_count == 1
+            _complete_step(worker, engine, group, meta)
+            assert engine._resident_windows["candidate"] == keys[:1]
+            assert list(scheduler.waiting) == [pending]
+            demand = scheduler.schedule()
+            assert demand.num_scheduled_tokens == {"candidate": candidate - 16}
+            assert engine._protected_count == 1
+            plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
+            assert tuple(plan.all_ucm_keys) == keys[:1]
+            _complete_step(worker, engine, group, demand.kv_connector_metadata)
+            _verify_layers(worker, plan, keys[:1], size, source[:size])
+            assert not engine._protected_count and not engine._load_credits
+            return
+        if mode == "bypass_expiry":
+            # Drop the speculative hit at allocation while the original
+            # SSD job still owns both slots. Its receipt must be consumed.
+            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            engine.advance(idle=False, model_advanced=True)
+            assert list(scheduler.waiting) == [pending]
+            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
+            retracted = scheduler.schedule()
+            assert not retracted.num_scheduled_tokens
+            assert not scheduler.waiting and pending in scheduler.deferred_waiting
+            assert engine._protected_count == len(keys)
         if mixed and admitted:
             job = entry.load_plans[0].prepared_job
             assert set(engine._load_credits[job.job_id]) == set(keys)
@@ -403,6 +445,8 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert list(scheduler.waiting) == [later, longer]
             ready_order = [later, longer, pending]
         _complete_step(worker, engine, group, meta)
+        if mode == "bypass_expiry":
+            engine.advance(idle=False)
         if queued:
             assert not engine.preparing
             assert list(scheduler.waiting) == ([pending] if normal else ready_order)

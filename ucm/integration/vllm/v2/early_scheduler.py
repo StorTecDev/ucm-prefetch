@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.request_queue import SchedulingPolicy
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .ready_connector import ReadyConnectorScheduler
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 class EarlyScheduler(Scheduler):
-    """Keep vLLM's FCFS waiting queue limited to compute-ready requests."""
+    """Admit only ready requests and minimize estimated TTFT on insertion."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -25,6 +25,7 @@ class EarlyScheduler(Scheduler):
             raise TypeError("EarlyScheduler requires the early_adapter V2 connector")
         if (
             self.policy != SchedulingPolicy.FCFS
+            or not isinstance(self.waiting, FCFSRequestQueue)
             or self.scheduler_config.async_scheduling
             or self.vllm_config.speculative_config is not None
             or self.is_encoder_decoder
@@ -41,8 +42,9 @@ class EarlyScheduler(Scheduler):
         connector.bind_queues(self._local_prefix, self._enqueue_ready)
 
     def _enqueue_ready(self, request: Request) -> None:
-        # Publication order defines FCFS even when an older SSD read finishes late.
-        self.waiting.add_request(request)
+        queue = self.waiting
+        assert isinstance(queue, FCFSRequestQueue)
+        queue.insert(self._early.ready_position(request, queue), request)
         if not self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.discard(request)
 

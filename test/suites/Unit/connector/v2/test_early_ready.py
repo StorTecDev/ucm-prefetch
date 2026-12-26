@@ -1,5 +1,6 @@
 """Event ordering, storage ownership and liveness of the READY scheduler."""
 
+from itertools import accumulate, product
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -79,7 +80,42 @@ class Harness:
         )
 
 
-def test_queued_publication_fifo_no_pending_poll_or_resort():
+def test_queued_mean_ttft_matches_exhaustive_insertion():
+    from ucm.integration.vllm.v2.ready_connector import _minimum_mean_ttft_position
+
+    assert _minimum_mean_ttft_position([10, 40, 60], 20) == 1
+    for length in range(7):
+        for waiting in product((1, 3, 8), repeat=length):
+            for incoming in (1, 2, 3, 5, 8, 9):
+                totals = [
+                    sum(accumulate(waiting[:i] + (incoming,) + waiting[i:]))
+                    for i in range(length + 1)
+                ]
+                best = min(totals)
+                expected = max(i for i, value in enumerate(totals) if value == best)
+                assert _minimum_mean_ttft_position(iter(waiting), incoming) == expected
+
+
+def test_queued_insertion_uses_suffix_without_rescanning_store():
+    h = Harness()
+    short, long, incoming = [h.add(key, 4) for key in ("short", "long", "new")]
+    h.local.side_effect = [384, 0, 128]
+    # Equal prompt sizes yield different costs. The last request is missing
+    # one chunk on SSD, so it becomes eligible after the other two.
+    h.store.lookup_on_prefix.side_effect = [
+        (-1, False), (-1, False), (0, True), (0, True), (0, False)
+    ]
+    job = h.dispatch()["new"].prefetch_job
+    assert h.ready == [short, long]
+    h.complete(job)
+    assert h.ready == [short, long, incoming]
+    before = list(h.store.mock_calls)
+    assert h.engine.ready_position(incoming, iter([short, long])) == 1
+    assert h.store.mock_calls == before
+    assert h.local.call_count == 3
+
+
+def test_queued_equal_cost_publication_fifo_no_pending_poll_or_resort():
     h = Harness(ranks=2)
     first, second, third = [h.add(key) for key in ("a", "b", "c")]
     jobs = h.dispatch()

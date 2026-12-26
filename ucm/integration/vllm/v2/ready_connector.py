@@ -12,7 +12,7 @@ from .early_prefetch import EarlyConnectorScheduler
 from .kv_cache_spec import RestorePolicy
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from vllm.v1.request import Request
 
@@ -23,6 +23,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _minimum_mean_ttft_position(waiting: Iterable[int], incoming: int) -> int:
+    """Minimize estimated mean TTFT with one stable insertion.
+
+    Args:
+        waiting: Estimated service costs in current READY order.
+        incoming: Estimated service cost of the newly eligible request.
+
+    Returns:
+        The last minimum-cost insertion index, preserving FIFO on ties.
+    """
+    # Elapsed waits and the common divisor cancel. With serial service,
+    # crossing one request delays the newcomer by its cost and saves that
+    # request the newcomer's cost. Prefix sums cover all gaps in one pass.
+    delta = best_delta = position = 0
+    for index, cost in enumerate(waiting, start=1):
+        delta += cost - incoming
+        if delta <= best_delta:
+            best_delta = delta
+            position = index
+    return position
+
+
 @dataclass(frozen=True)
 class _ReadyPrefix:
     """A snapshot of the local prefix followed by protected L1 chunks."""
@@ -30,6 +52,7 @@ class _ReadyPrefix:
     attempt: int
     local: int
     end: int
+    remaining_tokens: int
 
 
 class ReadyConnectorScheduler(EarlyConnectorScheduler):
@@ -84,7 +107,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             return
         end = self._prefetch_ends.get(key)
         if state.prefetch_failed:
-            self._publish(key, 0, 0)
+            self._publish(key, state.hbm_hit_tokens, state.hbm_hit_tokens)
         elif (
             end is not None
             and state.num_preemptions == state.request.num_preemptions
@@ -112,10 +135,23 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             raise RuntimeError("Cannot publish an unfinished or retired prefetch")
         assert self._enqueue is not None
         request = self.preparing.pop(key)
-        self._ready[key] = _ReadyPrefix(request.num_preemptions, local, end)
+        # A common per-token time scale cancels in the comparison. Freeze
+        # the estimate here so insertion never reprobes HBM or the Store.
+        self._ready[key] = _ReadyPrefix(
+            request.num_preemptions, local, end, max(1, state.num_tokens - end)
+        )
         self._enqueue(request)
         self._turn.pop(key, None)
         self._completed.discard(key)
+
+    def ready_position(self, request: Request, waiting: Iterable[Request]) -> int:
+        """Select a gap using only the current READY snapshots."""
+        costs = (
+            self._ready[str(queued.request_id)].remaining_tokens for queued in waiting
+        )
+        return _minimum_mean_ttft_position(
+            costs, self._ready[str(request.request_id)].remaining_tokens
+        )
 
     def _covered(self, state: RequestState, end: int) -> bool:
         chunk = self.spec.chunk_size
@@ -145,7 +181,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
                 self._turn.setdefault(key, next(self._sequence))
             else:
                 # No external hit: computation needs no storage dependency.
-                self._publish(key, 0, 0)
+                self._publish(key, state.hbm_hit_tokens, state.hbm_hit_tokens)
         return offer
 
     def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
@@ -158,7 +194,8 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         ):
             # Prepare failed before any grant. Preserve V2's recompute path.
             self._release_resident(key)
-            self._publish(key, 0, 0)
+            local = self._request_states[key].hbm_hit_tokens
+            self._publish(key, local, local)
 
     def advance(self, *, idle: bool) -> None:
         """Publish only complete protected ranges or explicit recompute plans.

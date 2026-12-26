@@ -378,16 +378,20 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert set(engine._load_credits[job.job_id]) == set(keys)
             assert engine._protected_count == len(keys)
         if queued and not normal:
-            # A later cache miss becomes eligible while the original SSD
-            # producer is still running. It must keep its place at the head.
+            # The SSD completion leaves 48 tokens between two misses costing
+            # 16 and 64. Publication must affect this very next model step.
             later = request("later", 16, 3)
+            longer = request("longer", 64, 4)
             scheduler.add_request(later)
+            scheduler.add_request(longer)
             engine.advance(idle=True)
-            assert list(scheduler.waiting) == [later]
+            assert list(scheduler.waiting) == [later, longer]
         _complete_step(worker, engine, group, meta)
         if queued:
             assert not engine.preparing
-            assert list(scheduler.waiting) == ([pending] if normal else [later, pending])
+            assert list(scheduler.waiting) == (
+                [pending] if normal else [later, pending, longer]
+            )
             assert pending not in scheduler.deferred_waiting
         if mixed and admitted:
             assert not engine._load_credits
@@ -399,7 +403,8 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             expected = {"candidate": candidate - 32}
             if queued:
                 expected["later"] = 16
-                assert list(second.num_scheduled_tokens) == ["later", "candidate"]
+                expected["longer"] = 64
+                assert list(second.num_scheduled_tokens) == ["later", "candidate", "longer"]
             assert second.num_scheduled_tokens == expected
             meta = second.kv_connector_metadata
             entry = meta.requests["candidate"]

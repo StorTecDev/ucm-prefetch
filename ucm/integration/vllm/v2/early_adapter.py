@@ -39,7 +39,10 @@ def _select_components(
     if isinstance(scheduler_cls, type):
         scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
     mixed = scheduler_cls == "ucm.integration.vllm.v2.mixed_scheduler.MixedBatchScheduler"
+    queued = scheduler_cls == "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
     if not enabled or not context.use_prefetch:
+        if queued:
+            raise ValueError("READY scheduling requires early prefetch")
         if mixed:
             raise ValueError(
                 "Mixed scheduling requires enable_early_prefetch and use_prefetch"
@@ -49,6 +52,12 @@ def _select_components(
     layer_window = context.use_layerwise and all(
         group.restore_policy is RestorePolicy.FA for group in context.spec.groups
     )
+    if queued:
+        if not layer_window or failure_policy != "fail":
+            raise ValueError("READY scheduling requires layerwise FA and fail policy")
+        from .ready_connector import ReadyConnectorScheduler
+
+        return ReadyConnectorScheduler, EarlyConnectorWorker
     if mixed:
         if not layer_window or failure_policy != "fail":
             raise ValueError("Mixed scheduling requires layerwise FA and fail policy")

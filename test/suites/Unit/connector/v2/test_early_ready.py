@@ -1,0 +1,221 @@
+"""Event ordering, storage ownership and liveness of the READY scheduler."""
+
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
+
+
+class Harness:
+    """Use the native key planner and rank receipts with controllable SSD latency."""
+
+    def __init__(self, *, ranks=1, budget=64):
+        from ucm.integration.vllm.v2.kv_cache_spec import (
+            RestorePolicy,
+            UCMKVCacheGroupSpec,
+            UCMKVCacheSpec,
+        )
+        from ucm.integration.vllm.v2.ready_connector import ReadyConnectorScheduler
+        from ucm.integration.vllm.v2.runtime import ParallelTopology
+
+        context = NS(
+            spec=UCMKVCacheSpec((UCMKVCacheGroupSpec(0, 128, frozenset()),), 128, "npu"),
+            parallel_topology=ParallelTopology(pcp_size=ranks),
+            launch_config={},
+            fingerprint="test",
+            num_hash_lookahead_tokens=0,
+            use_prefetch=True,
+            use_layerwise=True,
+            drop_eagle_block=False,
+        )
+        engine = self.engine = ReadyConnectorScheduler(context)
+        engine.shards_by_group = {0: ((0, 0),)}
+        engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
+        engine._chunk_hasher = lambda req: req.hashes
+        engine._cache_windows = True
+        engine._prefetch_budget = budget
+        self.resident = set()
+        store = self.store = engine._store_scheduler = Mock()
+        store._proxy.UcmError = RuntimeError
+        store.prepare_offload.return_value = ()
+        store.lookup_on_prefix.side_effect = lambda keys: (
+            len(keys) - 1, not self.resident.issuperset(keys)
+        )
+        store.prepare_prefetch.side_effect = lambda keys: tuple(
+            key for key in keys if key not in self.resident
+        )
+        store.finish_prefetch.side_effect = lambda keys, ok: (
+            self.resident.update(keys) if ok else None
+        )
+        self.ready = []
+        self.local = Mock(return_value=0)
+        engine.bind_queues(self.local, self.ready.append)
+
+    def add(self, key, blocks=1, *, prefix=None):
+        req = NS(
+            request_id=key, num_tokens=128 * blocks + 1, num_preemptions=0,
+            num_computed_tokens=0, skip_reading_external_kv=False,
+            all_token_ids=range(128 * blocks + 1),
+            hashes=tuple(f"{prefix or key}-{i}".encode().ljust(16, b".") for i in range(blocks)),
+        )
+        self.engine.on_new_request(req)
+        self.engine.park(req)
+        return req
+
+    def dispatch(self):
+        self.engine.advance(idle=True)
+        output = NS(kv_connector_block_state=NS(req_ids=[]))
+        return self.engine.build_connector_meta(output).requests
+
+    def complete(self, job, rank=0, *, ok=True):
+        from ucm.integration.vllm.v2.protocol import JobResult, UCMWorkerMetadata
+        from ucm.integration.vllm.v2.runtime import ParallelRank
+
+        result = JobResult(job.job_id, ParallelRank(pcp_rank=rank), ok)
+        self.engine.update_connector_output(
+            NS(kv_connector_worker_meta=UCMWorkerMetadata(job_results={result}))
+        )
+
+
+def test_queued_publication_fifo_no_pending_poll_or_resort():
+    h = Harness(ranks=2)
+    first, second, third = [h.add(key) for key in ("a", "b", "c")]
+    jobs = h.dispatch()
+    assert not h.ready and len(h.engine.preparing) == 3
+    before = h.store.lookup_on_prefix.call_count
+    for _ in range(20):
+        assert not h.dispatch()
+    assert h.local.call_count == 3
+    assert h.store.lookup_on_prefix.call_count == before
+    for name in ("c", "b", "a"):
+        h.complete(jobs[name].prefetch_job, 0)
+        h.complete(jobs[name].prefetch_job, 0)
+    assert not h.ready
+    for name in ("b", "c", "a"):
+        h.complete(jobs[name].prefetch_job, 1)
+        h.complete(jobs[name].prefetch_job, 1)
+    assert h.ready == [second, third, first]
+    assert not h.engine.preparing
+    assert h.store.finish_prefetch.call_count == 3
+    assert h.engine.get_num_new_matched_tokens(first, 0) == (128, False)
+
+
+def test_queued_partial_grant_rechecks_remaining_prefix():
+    h = Harness()
+    req = h.add("a", 2)
+    h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    first = h.dispatch()["a"].prefetch_job
+    h.complete(first)
+    assert not h.ready
+    second = h.dispatch()["a"].prefetch_job
+    assert set(first.ucm_keys).isdisjoint(second.ucm_keys)
+    assert not h.ready
+    h.complete(second)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (128, False)
+
+
+def test_queued_last_grant_and_last_rank_required():
+    h = Harness(budget=2, ranks=2)
+    req = h.add("a", 3)
+    h.local.return_value = 0
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    keys = make_ucm_chunk_ids(req.hashes, group_id=0)
+    # Simulate one key filtered by a producer outside the early ledger.
+    h.engine._protect_mixed_hits = Mock()
+    h.store.prepare_prefetch.side_effect = lambda batch: batch[-1:]
+    parts = h.dispatch()["a"].prefetch_job.parts
+    assert len(parts) == 2
+    h.complete(parts[1], 1)
+    h.complete(parts[1])
+    h.complete(parts[0])
+    assert not h.ready
+    h.complete(parts[0], 1)
+    assert not h.ready
+    assert keys[0] not in h.resident
+    h.engine.advance(idle=False)
+    assert not h.ready
+    h.engine.request_finished("a")
+    assert not h.engine._protected_count
+
+
+def test_queued_distinguishes_shared_producer_and_capacity():
+    h = Harness(budget=1)
+    first = h.add("first", prefix="same")
+    other = h.add("other", prefix="same")
+    h.add("third")
+    jobs = h.dispatch()
+    assert list(jobs) == ["first"]
+    h.complete(jobs["first"].prefetch_job)
+    assert not h.dispatch()
+    assert h.ready == [first, other]
+    assert h.engine._protected_count == 1
+    h.engine.request_finished("first")
+    assert h.engine._protected_count == 1
+    assert not h.dispatch()
+    h.engine.request_finished("other")
+    assert list(h.dispatch()) == ["third"]
+
+
+@pytest.mark.parametrize("after_dispatch", [True, False])
+def test_queued_abort_cannot_resurrect_request(after_dispatch):
+    h = Harness(ranks=2)
+    h.add("old")
+    if after_dispatch:
+        job = h.dispatch()["old"].prefetch_job
+    else:
+        h.engine.advance(idle=True)
+    h.engine.request_finished("old")
+    if after_dispatch:
+        assert h.engine._protected_count == 1
+        h.complete(job)
+        h.complete(job, 1)
+    assert not h.ready and not h.engine.preparing
+    assert not h.engine._protected_count and not h.engine.has_pending_push_work()
+    assert h.store.finish_prefetch.call_count == 1
+
+
+def test_queued_failed_prefetch_only_allows_recompute():
+    h = Harness()
+    req = h.add("r")
+    job = h.dispatch()["r"].prefetch_job
+    h.complete(job, ok=False)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert not h.engine._protected_count
+
+
+def test_queued_capacity_stall_no_hidden_ssd_on_demand():
+    h = Harness(budget=1)
+    req = h.add("r", 2)
+    first = h.dispatch()["r"].prefetch_job
+    h.complete(first)
+    assert not h.ready
+    h.engine.advance(idle=False)
+    assert not h.ready
+    h.engine.advance(idle=True)
+    assert h.ready == [req]
+    h.store.lookup_on_prefix.reset_mock()
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
+    h.store.lookup_on_prefix.assert_not_called()
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+def test_queued_hbm_and_resident_hits_require_no_ssd():
+    h = Harness()
+    a = h.add("a")
+    b = h.add("b", 2)
+    h.local.return_value = 128
+    h.store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    assert not h.dispatch()
+    assert h.ready == [a, b]
+    assert h.engine.get_num_new_matched_tokens(a, 128) == (0, False)
+    assert h.engine.get_num_new_matched_tokens(b, 128) == (128, False)
+    assert h.engine.get_num_new_matched_tokens(b, 0) == (0, False)
+    assert h.engine.get_num_new_matched_tokens(b, 256) == (0, False)
+    h.store.prepare_prefetch.assert_not_called()

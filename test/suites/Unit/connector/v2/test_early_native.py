@@ -21,7 +21,8 @@ pytestmark = [
 
 
 def _make_scheduler(
-    path, *, mixed=True, prefetch=None, layerwise=True, early=True, single_slot=False
+    path, *, mixed=True, prefetch=None, layerwise=True, early=True,
+    single_slot=False, queued=False,
 ):
     import torch
     from transformers import LlamaConfig
@@ -43,6 +44,7 @@ def _make_scheduler(
     )
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from ucm.integration.vllm.v2.early_scheduler import EarlyScheduler
     from ucm.integration.vllm.v2.mixed_scheduler import MixedBatchScheduler
 
     assert current_platform.device_type == "cpu"
@@ -94,7 +96,7 @@ def _make_scheduler(
         max_model_len=512,
         enable_chunked_prefill=True,
         async_scheduling=False,
-        scheduler_cls=MixedBatchScheduler if mixed else None,
+        scheduler_cls=EarlyScheduler if queued else MixedBatchScheduler if mixed else None,
         watermark=0.0,
     )
     cache = CacheConfig(block_size=16, enable_prefix_caching=True)
@@ -219,6 +221,8 @@ def _complete_step(worker, engine, group, meta):
         (32, 144, False, "mixed"),
         (128, 80, False, "mixed"),
         (0, 80, False, "early"),
+        (0, 80, False, "queued"),
+        (32, 80, False, "queued"),
         (0, 80, False, "retry"),
         (0, 80, False, "shared_retry"),
         (0, 80, False, "bulk"),
@@ -246,10 +250,10 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         MixedConnectorWorker,
     )
     from ucm.integration.vllm.v2.mixed import MixedRequestMetadata
-    from ucm.integration.vllm.v2.mixed_scheduler import MixedBatchScheduler
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
     mixed = mode == "mixed"
+    queued = mode == "queued"
     retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
     scheduler = _make_scheduler(
@@ -259,6 +263,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         layerwise=not mode.startswith("bulk"),
         early=mode != "standard",
         single_slot=retry_capacity,
+        queued=queued,
     )
     layout = scheduler.kv_cache_config
     group = layout.kv_cache_groups[0]
@@ -286,7 +291,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     source = _seed_lower_tier(ctx, seed, size)[: len(keys) * size]
     tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
     scheduler_cls, worker_cls = _select_components(
-        ctx, MixedBatchScheduler if mixed else None, "fail"
+        ctx, type(scheduler) if mixed or queued else None, "fail"
     )
     assert type(engine) is scheduler_cls
     assert scheduler.connector.may_load_async(pending) is False
@@ -295,7 +300,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert scheduler_cls is UCMConnectorScheduler
     if mixed:
         assert worker_cls is MixedConnectorWorker
-    elif mode == "early" or retry_capacity:
+    elif mode == "early" or retry_capacity or queued:
         assert worker_cls is EarlyConnectorWorker
     elif mode == "bulk":
         assert worker_cls is EarlyPrefetchWorker
@@ -358,7 +363,11 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if admitted:
             expected["candidate"] = candidate - 32
         assert output.num_scheduled_tokens == expected
-        assert list(scheduler.waiting) == ([] if admitted else [pending])
+        assert list(scheduler.waiting) == ([] if admitted or queued else [pending])
+        if queued:
+            assert list(engine.preparing) == ["candidate"]
+            assert scheduler.get_request_counts() == (int(bool(normal)), 1)
+            assert not engine._ready
         meta = output.kv_connector_metadata
         entry = meta.requests["candidate"]
         assert (entry.prefetch_job is not None) is prefetch
@@ -368,7 +377,18 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             job = entry.load_plans[0].prepared_job
             assert set(engine._load_credits[job.job_id]) == set(keys)
             assert engine._protected_count == len(keys)
+        if queued and not normal:
+            # A later cache miss becomes eligible while the original SSD
+            # producer is still running. It must keep its place at the head.
+            later = request("later", 16, 3)
+            scheduler.add_request(later)
+            engine.advance(idle=True)
+            assert list(scheduler.waiting) == [later]
         _complete_step(worker, engine, group, meta)
+        if queued:
+            assert not engine.preparing
+            assert list(scheduler.waiting) == ([pending] if normal else [later, pending])
+            assert pending not in scheduler.deferred_waiting
         if mixed and admitted:
             assert not engine._load_credits
             assert not engine._protected_count
@@ -376,7 +396,11 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if not normal and prefetch:
             # An async prefetch may be the only work in the first step.
             second = scheduler.schedule()
-            assert second.num_scheduled_tokens == {"candidate": candidate - 32}
+            expected = {"candidate": candidate - 32}
+            if queued:
+                expected["later"] = 16
+                assert list(second.num_scheduled_tokens) == ["later", "candidate"]
+            assert second.num_scheduled_tokens == expected
             meta = second.kv_connector_metadata
             entry = meta.requests["candidate"]
             assert not isinstance(entry, MixedRequestMetadata)
@@ -384,6 +408,18 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             _complete_step(worker, engine, group, meta)
         if admitted or not normal:
             _verify_layers(worker, entry.load_plans[0], keys, size, source)
+        if queued:
+            from vllm.v1.request import RequestStatus
+
+            if not normal:
+                assert not engine._protected_count
+                scheduler.running.remove(pending)
+                scheduler._preempt_request(pending, time.monotonic())
+                assert pending.request_id in engine.preparing
+                assert pending not in scheduler.waiting
+            scheduler.finish_requests("candidate", RequestStatus.FINISHED_ABORTED)
+            assert not engine._protected_count and not engine._ready
+            assert not engine.preparing and not scheduler.waiting
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()

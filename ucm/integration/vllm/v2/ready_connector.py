@@ -1,0 +1,224 @@
+"""Event-driven SSD preparation for the opt-in READY scheduler."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from itertools import count
+from typing import TYPE_CHECKING
+
+from .early_prefetch import EarlyConnectorScheduler
+from .kv_cache_spec import RestorePolicy
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from vllm.v1.request import Request
+
+    from .connector_scheduler import PendingJob, RequestState
+    from .early_prefetch import _Offer
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ReadyPrefix:
+    """A snapshot of the local prefix followed by protected L1 chunks."""
+
+    attempt: int
+    local: int
+    end: int
+
+
+class ReadyConnectorScheduler(EarlyConnectorScheduler):
+    """Keep storage admission on the scheduler thread and out of demand probes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.preparing: dict[str, Request] = {}
+        self._ready: dict[str, _ReadyPrefix] = {}
+        self._enqueue: Callable[[Request], None] | None = None
+        self._completed: set[str] = set()
+        self._sequence = count()
+        self._turn: dict[str, int] = {}
+        self._local_prefix: Callable[[Request], int] | None = None
+
+    def bind_queues(
+        self, local_prefix: Callable[[Request], int], enqueue: Callable[[Request], None]
+    ) -> None:
+        """Bind the two native FCFS hooks on the scheduler thread."""
+        self._local_prefix = local_prefix
+        self._enqueue = enqueue
+
+    def park(self, request: Request) -> None:
+        """Register a new or preempted attempt without touching the Store."""
+        key = str(request.request_id)
+        if key in self.preparing or key in self._ready:
+            raise RuntimeError("Duplicate waiting request")
+        self.preparing[key] = request
+        self._arrivals.setdefault(key, time.monotonic())
+
+    def _preparation_prefix(self, state: RequestState) -> int:
+        assert self._local_prefix is not None
+        return self._local_prefix(state.request)
+
+    def _prepare_for_dispatch(self) -> None:
+        # Decisions must be visible before vLLM admits requests. Metadata
+        # construction only dispatches the jobs already granted by advance().
+        pass
+
+    def _repin_prefetch(self, job: PendingJob) -> None:
+        super()._repin_prefetch(job)
+        key = job.request_id
+        state = self._request_states.get(key)
+        # The parent has closed the Store windows and retired all parts of
+        # this callback. Multiple ranks/parts must cause just one recheck.
+        if (
+            state is None or state.finished or key not in self.preparing
+            or key in self._ready or state.prefetch_job_id is not None
+        ):
+            return
+        end = self._prefetch_ends.get(key)
+        if state.prefetch_failed:
+            self._publish(key, 0, 0)
+        elif (
+            end is not None and state.num_preemptions == state.request.num_preemptions
+            and self._covered(state, end)
+        ):
+            self._stop_waiting(key)
+            self._publish(key, state.hbm_hit_tokens, end)
+        else:
+            self._completed.add(key)
+
+    def _resume_turns(self, retries: set[str]) -> tuple[tuple[str, float], ...]:
+        # Readiness changes are sparse. Revisit only the signalled turns in
+        # frozen HRRN order, without walking every outstanding producer.
+        changed = self._completed | retries
+        self._completed.clear()
+        return tuple(
+            (key, self._continuations[key])
+            for key in sorted(changed, key=self._turn.__getitem__)
+            if key in self._continuations
+        )
+
+    def _publish(self, key: str, local: int, end: int) -> None:
+        state = self._request_states[key]
+        if state.prefetch_job_id is not None or state.finished:
+            raise RuntimeError("Cannot publish an unfinished or retired prefetch")
+        assert self._enqueue is not None
+        request = self.preparing.pop(key)
+        self._ready[key] = _ReadyPrefix(request.num_preemptions, local, end)
+        self._enqueue(request)
+        self._turn.pop(key, None)
+        self._completed.discard(key)
+
+    def _covered(self, state: RequestState, end: int) -> bool:
+        chunk = self.spec.chunk_size
+        hashes = state.chunk_hashes[state.hbm_hit_tokens // chunk:end // chunk]
+        required = self._lookup_keys(hashes, RestorePolicy.FA)
+        held = self._resident_windows.get(str(state.request.request_id), ())
+        return bool(required) and set(required).issubset(held)
+
+    def _hold_resident(self, key: str, tokens: int) -> None:
+        super()._hold_resident(key, tokens)
+        state = self._request_states[key]
+        local = state.hbm_hit_tokens
+        if self._covered(state, local + tokens):
+            self._publish(key, local, local + tokens)
+        elif key not in self._capacity_waiters:
+            self._defer(key, self._resident_since[key], refused=True)
+
+    def _offer(self, key: str, entered: float, *, rank: bool = False) -> _Offer | None:
+        state = self._request_states[key]
+        if state.request.skip_reading_external_kv:
+            self._refresh_attempt(state)
+            self._publish(key, 0, 0)
+            return None
+        offer = super()._offer(key, entered, rank=rank)
+        if offer is None and key not in self._ready:
+            if key in self._capacity_waiters:
+                self._turn.setdefault(key, next(self._sequence))
+            else:
+                # No external hit: computation needs no storage dependency.
+                self._publish(key, 0, 0)
+        return offer
+
+    def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
+        key = offer.request_id
+        self._turn.setdefault(key, next(self._sequence))
+        super()._admit_offer(offer, retry=retry)
+        if (self._request_states[key].prefetch_job_id is None
+                and key not in self._capacity_waiters):
+            # Prepare failed before any grant. Preserve V2's recompute path.
+            self._release_resident(key)
+            self._publish(key, 0, 0)
+
+    def advance(self, *, idle: bool) -> None:
+        """Publish only complete protected ranges or explicit recompute plans.
+
+        Args:
+            idle: No other request can release capacity through computation.
+        """
+        if not self.preparing:
+            return
+        if not self._cache_windows or not self._prefetch_budget:
+            raise ValueError("READY scheduling requires Cache and Posix with a prefetch window")
+        if self._arrivals or self._completed or self._retry_available():
+            self.prepare_waiting(retry_capacity=True)
+
+        if (idle and not self._ready and self._capacity_waiters
+                and not self._pending_jobs and not self._arrivals
+                and not self._retry_available()):
+            # An oversized prefix or mutually pinned partial grants can fill
+            # the window with no producer left. Never demand-read missing SSD
+            # slots on the compute path. Consume the longest pinned prefix.
+            key = next(iter(self._capacity_waiters))
+            state = self._request_states[key]
+            local = self._preparation_prefix(state)
+            chunk = self.spec.chunk_size
+            end = local
+            held = set(self._resident_windows.get(key, ()))
+            for block in state.chunk_hashes[local // chunk:]:
+                if not held.issuperset(self._lookup_keys((block,), RestorePolicy.FA)):
+                    break
+                end += chunk
+            self._stop_waiting(key)
+            logger.warning("READY capacity stall: recompute beyond %d tokens", end)
+            self._publish(key, local, end)
+
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        key = str(request.request_id)
+        prefix = self._ready[key]
+        if prefix.attempt != request.num_preemptions:
+            raise RuntimeError("Stale READY prefix")
+        state = self._request_states[key]
+        state.hbm_hit_tokens = num_computed_tokens
+        # Local hits can shrink between promotion and allocation. A gap
+        # invalidates the external suffix and must never trigger demand IO.
+        if num_computed_tokens < prefix.local or request.skip_reading_external_kv:
+            return 0, False
+        return max(0, prefix.end - num_computed_tokens), False
+
+    def update_state_after_alloc(self, request: Request, num_external_tokens: int) -> None:
+        super().update_state_after_alloc(request, num_external_tokens)
+        self._ready.pop(str(request.request_id), None)
+
+    def request_finished(self, request_id: str) -> None:
+        key = str(request_id)
+        self.preparing.pop(key, None)
+        self._ready.pop(key, None)
+        self._completed.discard(key)
+        self._turn.pop(key, None)
+        super().request_finished(key)
+
+    def shutdown(self) -> None:
+        self._local_prefix = None
+        self._enqueue = None
+        self._ready.clear()
+        self.preparing.clear()
+        self._turn.clear()
+        self._completed.clear()
+        super().shutdown()

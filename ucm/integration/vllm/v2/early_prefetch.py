@@ -426,6 +426,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             else (0, ())
         )
 
+    def _preparation_prefix(self, state: RequestState) -> int:
+        return state.request.num_computed_tokens
+
     def _offer(
         self, key: str, entered: float, *, rank: bool = False
     ) -> _Offer | None:
@@ -440,7 +443,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         active = observer is not None and observer.begin()
         lower = None
         try:
-            tokens, keys = self._match(state, state.request.num_computed_tokens)
+            tokens, keys = self._match(state, self._preparation_prefix(state))
         finally:
             if active:
                 lower = observer.end()
@@ -643,6 +646,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             for key in self._continuations
         )
 
+    def _resume_turns(self, retries: set[str]) -> tuple[tuple[str, float], ...]:
+        return tuple(self._continuations.items())
+
     def prepare_waiting(self, *, retry_capacity: bool = False) -> None:
         """Resume eligible turns before admitting a fresh HRRN round."""
         if not retry_capacity and self._retry_available():
@@ -651,7 +657,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return
         retries = self._take_retries() if retry_capacity else set()
         # Finish each eligible handoff before a new lookup can pin that room.
-        for key, entered in tuple(self._continuations.items()):
+        for key, entered in self._resume_turns(retries):
             waiter = self._capacity_waiters.get(key)
             if waiter is not None:
                 if key not in retries or not self._can_retry(key, waiter):
@@ -835,12 +841,15 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if not num_external_tokens:
             self._release_resident(key)
 
-    def build_connector_meta(
-        self, scheduler_output: SchedulerOutput
-    ) -> UCMConnectorMetadata:
+    def _prepare_for_dispatch(self) -> None:
         # Retry after normal scheduling so quota recovery cannot turn this
         # step's demand hit into a wait for speculative IO.
         self.prepare_waiting(retry_capacity=bool(self._capacity_waiters))
+
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> UCMConnectorMetadata:
+        self._prepare_for_dispatch()
         order = dict.fromkeys(
             job.request_id for job in self._undispatched_prefetch_jobs.values()
         )

@@ -755,3 +755,69 @@ def test_queued_batch_position_matches_step_replay():
             for start in range(3):
                 expected = min(range(start, 3), key=lambda i: (scores[i], -i))
                 assert budget.position(order, incoming, start) == expected
+
+
+def test_queued_frozen_turn_progress_under_continuous_arrivals():
+    h = Harness(budget=3)
+    h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    h.add("a", 3)
+    h.add("b", 3)
+    done = []
+    for i in range(10):
+        for meta in h.dispatch().values():
+            h.complete(meta.prefetch_job)
+        while h.ready:
+            req = h.ready.pop(0)
+            assert h.engine.get_num_new_matched_tokens(req, 0) == (384, False)
+            done.append(req.request_id)
+            h.engine.request_finished(req.request_id)
+        if "b" in done:
+            break
+        h.add(f"later-{i}", 3)
+    assert done[:2] == ["a", "b"]
+    for key in list(h.engine.preparing):
+        h.engine.request_finished(key)
+    assert not h.engine._pending_jobs and not h.engine._protected_count
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_queued_late_failed_prefetch_after_hbm_promotion(cancel):
+    h = Harness(ranks=2)
+    req = h.add("r", 2)
+    job = h.dispatch()["r"].prefetch_job
+    h.local.return_value = 256
+    h.engine.advance(idle=False, model_advanced=True)
+    assert h.ready == [req]
+    if cancel:
+        h.engine.request_finished("r")
+    h.complete(job, ok=False)
+    assert h.engine._protected_count == 2
+    h.complete(job, 1)
+    assert not h.engine._protected_count
+    assert not h.engine._pending_jobs
+    if not cancel:
+        assert h.engine.get_num_new_matched_tokens(req, 256) == (0, False)
+        h.engine.update_state_after_alloc(req, 0)
+        h.engine.request_finished("r")
+    assert not h.engine._request_states and not h.engine._ready
+    assert not h.engine._bounds and not h.engine._hbm_probes
+
+
+def test_queued_proof_rejects_mixed_pin_that_strands_both_readers():
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    h = Harness(budget=3)
+    h.add("a", 3)
+    h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    job = h.dispatch()["a"].prefetch_job
+    req = h.add("b", 3)
+    keys = tuple(make_ucm_chunk_ids(req.hashes, group_id=0))
+    h.resident.add(keys[1])
+    h.engine.advance(idle=False)
+    assert h.engine._protected_count == 1
+    assert "b" not in h.engine._resident_windows
+    assert "b" in h.engine._capacity_waiters
+    h.complete(job)
+    h.engine.request_finished("b")
+    h.engine.request_finished("a")
+    assert not h.engine._protected_count

@@ -84,6 +84,8 @@ def test_queued_mean_ttft_matches_exhaustive_insertion():
     from ucm.integration.vllm.v2.ready_connector import _minimum_mean_ttft_position
 
     assert _minimum_mean_ttft_position([10, 40, 60], 20) == 1
+    assert _minimum_mean_ttft_position([10, 20, 20, 60], 20) == 1
+    assert _minimum_mean_ttft_position([30, 10, 40], 20) == 0
     for length in range(7):
         for waiting in product((1, 3, 8), repeat=length):
             for incoming in (1, 2, 3, 5, 8, 9):
@@ -91,8 +93,7 @@ def test_queued_mean_ttft_matches_exhaustive_insertion():
                     sum(accumulate(waiting[:i] + (incoming,) + waiting[i:]))
                     for i in range(length + 1)
                 ]
-                best = min(totals)
-                expected = max(i for i, value in enumerate(totals) if value == best)
+                expected = totals.index(min(totals))
                 assert _minimum_mean_ttft_position(iter(waiting), incoming) == expected
 
 
@@ -115,7 +116,7 @@ def test_queued_insertion_uses_suffix_without_rescanning_store():
     assert h.local.call_count == 3
 
 
-def test_queued_equal_cost_publication_fifo_no_pending_poll_or_resort():
+def test_queued_rank_completion_publishes_once_without_pending_polls():
     h = Harness(ranks=2)
     first, second, third = [h.add(key) for key in ("a", "b", "c")]
     jobs = h.dispatch()

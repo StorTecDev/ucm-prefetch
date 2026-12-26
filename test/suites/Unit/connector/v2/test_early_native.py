@@ -221,6 +221,7 @@ def _complete_step(worker, engine, group, meta):
         (32, 144, False, "mixed"),
         (128, 80, False, "mixed"),
         (0, 80, False, "early"),
+        (0, 48, False, "queued"),
         (0, 80, False, "queued"),
         (32, 80, False, "queued"),
         (0, 80, False, "retry"),
@@ -378,20 +379,21 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert set(engine._load_credits[job.job_id]) == set(keys)
             assert engine._protected_count == len(keys)
         if queued and not normal:
-            # The SSD completion leaves 48 tokens between two misses costing
-            # 16 and 64. Publication must affect this very next model step.
+            # A 16-token suffix ties the first miss. A 48-token suffix
+            # belongs between the two misses. Both must affect the next step.
             later = request("later", 16, 3)
             longer = request("longer", 64, 4)
             scheduler.add_request(later)
             scheduler.add_request(longer)
             engine.advance(idle=True)
             assert list(scheduler.waiting) == [later, longer]
+            ready_order = (
+                [pending, later, longer] if candidate == 48 else [later, pending, longer]
+            )
         _complete_step(worker, engine, group, meta)
         if queued:
             assert not engine.preparing
-            assert list(scheduler.waiting) == (
-                [pending] if normal else [later, pending, longer]
-            )
+            assert list(scheduler.waiting) == ([pending] if normal else ready_order)
             assert pending not in scheduler.deferred_waiting
         if mixed and admitted:
             assert not engine._load_credits
@@ -404,7 +406,9 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             if queued:
                 expected["later"] = 16
                 expected["longer"] = 64
-                assert list(second.num_scheduled_tokens) == ["later", "candidate", "longer"]
+                assert list(second.num_scheduled_tokens) == [
+                    req.request_id for req in ready_order
+                ]
             assert second.num_scheduled_tokens == expected
             meta = second.kv_connector_metadata
             entry = meta.requests["candidate"]

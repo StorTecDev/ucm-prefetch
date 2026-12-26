@@ -84,4 +84,7 @@ class EarlyScheduler(Scheduler):
         if self._pause_state == PauseState.UNPAUSED:
             idle = not (self.running or self.waiting or self.kv_holding_waiting)
             self._early.advance(idle=idle)
-        return super().schedule(throttle_prefills=throttle_prefills)
+        output = super().schedule(throttle_prefills=throttle_prefills)
+        # Only now has vLLM restored the skipped requests to its FCFS queue.
+        self._early.repark_expired(self.waiting.remove_request)
+        return output

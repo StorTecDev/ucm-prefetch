@@ -335,8 +335,13 @@ def test_queued_hbm_and_resident_hits_require_no_ssd():
     assert h.ready == [a, b]
     assert h.engine.get_num_new_matched_tokens(a, 128) == (0, False)
     assert h.engine.get_num_new_matched_tokens(b, 128) == (128, False)
-    assert h.engine.get_num_new_matched_tokens(b, 0) == (0, False)
     assert h.engine.get_num_new_matched_tokens(b, 256) == (0, False)
+    assert h.engine.get_num_new_matched_tokens(b, 0) == (None, False)
+    h.engine.repark_expired(h.ready.remove)
+    assert not h.dispatch()
+    assert h.ready == [a, b]
+    assert h.engine.get_num_new_matched_tokens(b, 0) == (256, False)
+    assert h.engine._protected_count == 2
     h.store.prepare_prefetch.assert_not_called()
 
 
@@ -351,5 +356,122 @@ def test_queued_capacity_stall_counts_partial_hbm_chunk_once():
     assert h.engine.get_num_new_matched_tokens(req, 64) == (64, False)
     with pytest.raises(RuntimeError, match="protected prefix"):
         h.engine._prepare_load_plan("r", NS(all_ucm_keys=(b"outside",)))
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+def test_queued_expired_hbm_requires_every_rank_before_republication():
+    h = Harness(ranks=4)
+    req = h.add("r", 2)
+    h.local.return_value = 256
+    assert not h.dispatch()
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.engine.repark_expired(h.ready.remove)
+    assert not h.ready
+    # Even if a subsequent speculative lookup still reports the old prefix,
+    # re-preparation must converge without another invalidation cycle.
+    job = h.dispatch()["r"].prefetch_job
+    for rank in (2, 0, 1):
+        h.complete(job, rank)
+        assert not h.ready
+    h.complete(job, 3)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (128, False)
+    assert h.engine._protected_count == 2
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+@pytest.mark.parametrize("cancel_at", ["deferred", "preparing", "in_flight"])
+def test_queued_expired_hbm_cancellation_retires_only_owned_windows(cancel_at):
+    h = Harness(ranks=2)
+    req = h.add("r", 2)
+    h.local.return_value = 128
+    job = h.dispatch()["r"].prefetch_job
+    h.complete(job)
+    h.complete(job, 1)
+    assert h.engine._protected_count == 1
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    if cancel_at != "deferred":
+        h.engine.repark_expired(h.ready.remove)
+        assert not h.engine._protected_count
+    if cancel_at == "in_flight":
+        job = h.dispatch()["r"].prefetch_job
+    h.engine.request_finished("r")
+    h.engine.repark_expired(h.ready.remove)
+    assert not h.engine._expired and not h.engine._refreshing
+    assert not h.engine._entered and not h.engine._ready and not h.engine.preparing
+    if cancel_at == "in_flight":
+        h.complete(job)
+        assert h.engine._protected_count
+        h.complete(job, 1)
+    assert not h.engine._protected_count and not h.engine.has_pending_push_work()
+
+
+def test_queued_expired_hbm_keeps_age_and_bypass_limit():
+    h = Harness(config={"early_ready_max_bypasses": 1})
+    waiting = _ready_queue(h)
+    req = h.add("r", 5)
+    age = h.engine._arrivals["r"]
+    h.local.return_value = 128
+    h.dispatch()
+    h.local.return_value = 0
+    first = h.add("first", 1)
+    h.dispatch()
+    assert waiting.popleft() is first
+    h.engine.update_state_after_alloc(first, 0)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.engine.repark_expired(waiting.remove)
+    assert h.engine._arrivals["r"] == age
+    assert not h.dispatch()
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
+    second = h.add("second", 1)
+    h.dispatch()
+    assert list(waiting) == [req, second]
+
+
+def test_queued_expired_hbm_refunds_crossing_and_resets_on_preemption():
+    h = Harness(config={"early_ready_max_bypasses": 1})
+    waiting = _ready_queue(h)
+    other = h.add("other", 4)
+    h.dispatch()
+    req = h.add("r", 5)
+    h.local.return_value = 384
+    h.dispatch()
+    assert list(waiting) == [req, other]
+    assert h.engine._ready["other"].bypasses
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
+    h.engine.repark_expired(waiting.remove)
+    assert not h.engine._ready["other"].bypasses
+    h.dispatch()
+    assert list(waiting) == [other, req]
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (0, False)
+    for queued in (other, req):
+        assert waiting.popleft() is queued
+        h.engine.update_state_after_alloc(queued, 0)
+    req.num_preemptions += 1
+    h.engine.park(req)
+    h.dispatch()
+    assert h.engine._ready["r"].local == 384
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+
+
+def test_queued_expired_hbm_tight_window_cannot_loop():
+    h = Harness(budget=1)
+    req = h.add("r", 2)
+    h.local.return_value = 128
+    h.complete(h.dispatch()["r"].prefetch_job)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.engine.repark_expired(h.ready.remove)
+    for _ in range(3):
+        jobs = h.dispatch()
+        if h.ready:
+            break
+        if jobs:
+            h.complete(jobs["r"].prefetch_job)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
     h.engine.request_finished("r")
     assert not h.engine._protected_count

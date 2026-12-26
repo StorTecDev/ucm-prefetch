@@ -223,6 +223,7 @@ def _complete_step(worker, engine, group, meta):
         (0, 80, False, "early"),
         (0, 48, False, "queued"),
         (0, 80, False, "queued"),
+        (0, 80, False, "expired_hbm"),
         (32, 80, False, "queued"),
         (0, 80, False, "retry"),
         (0, 80, False, "shared_retry"),
@@ -254,7 +255,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
     mixed = mode == "mixed"
-    queued = mode == "queued"
+    queued = mode in ("queued", "expired_hbm")
     retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
     scheduler = _make_scheduler(
@@ -321,6 +322,19 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if retry_capacity:
             engine.on_new_request(producer)
         scheduler.add_request(pending)
+        if mode == "expired_hbm":
+            # Only the speculative probe sees the cached predecessor. Actual
+            # allocation uses the empty KV manager and the real SSD fixture.
+            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            stale = scheduler.schedule()
+            assert not stale.num_scheduled_tokens
+            assert pending in scheduler.deferred_waiting
+            assert not scheduler.waiting and not engine._ready
+            assert list(engine.preparing) == ["candidate"]
+            assert engine.has_pending_push_work()
+            assert not engine._pending_jobs
+            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
+            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
         if retry_capacity:
             assert not (tmp_path / ".ucm_read_leases").exists()
             empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
-from itertools import count, islice
+from dataclasses import dataclass, field, replace
+from itertools import chain, count, islice
 from typing import TYPE_CHECKING
 
 from .early_prefetch import EarlyConnectorScheduler
@@ -77,6 +77,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             raise ValueError("early_ready_max_bypasses must be a positive integer")
         self.preparing: dict[str, Request] = {}
         self._ready: dict[str, _ReadyPrefix] = {}
+        self._expired: dict[str, Request] = {}
+        self._refreshing: dict[str, _ReadyPrefix] = {}
+        self._entered: dict[str, float] = {}
         self._enqueue: Callable[[Request], None] | None = None
         self._completed: set[str] = set()
         self._sequence = count()
@@ -96,10 +99,14 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         if key in self.preparing or key in self._ready:
             raise RuntimeError("Duplicate waiting request")
         self.preparing[key] = request
-        self._arrivals.setdefault(key, time.monotonic())
+        self._entered[key] = self._arrivals.setdefault(key, time.monotonic())
 
     def _preparation_prefix(self, state: RequestState) -> int:
         assert self._local_prefix is not None
+        # Once an unpinned HBM prediction has expired, protect the prefix
+        # from the start. Another eviction cannot force a second round.
+        if str(state.request.request_id) in self._refreshing:
+            return 0
         return self._local_prefix(state.request)
 
     def _prepare_for_dispatch(self) -> None:
@@ -155,6 +162,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._ready[key] = _ReadyPrefix(
             request.num_preemptions, local, end, max(1, state.num_tokens - end)
         )
+        previous = self._refreshing.pop(key, None)
+        if previous is not None:
+            self._ready[key].bypasses.update(previous.bypasses)
         self._enqueue(request)
         self._turn.pop(key, None)
         self._completed.discard(key)
@@ -212,6 +222,16 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
                 self._publish(key, state.hbm_hit_tokens, state.hbm_hit_tokens)
         return offer
 
+    def _protect_mixed_hits(self, offer: _Offer) -> None:
+        # On a refresh, pinning an old suffix outside the largest possible
+        # prefix could take the last slot from the missing leading chunk.
+        # Lookup keys are chunk-major. Only trim the speculative pin list,
+        # keeping the original offer for HRRN, grants and completion.
+        if offer.request_id in self._refreshing and len(offer.keys) > self._prefetch_budget:
+            prefix = tuple(islice(dict.fromkeys(offer.keys), self._prefetch_budget))
+            offer = replace(offer, keys=prefix)
+        super()._protect_mixed_hits(offer)
+
     def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
         key = offer.request_id
         self._turn.setdefault(key, next(self._sequence))
@@ -266,19 +286,50 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             logger.warning("READY capacity stall: recompute beyond %d tokens", end)
             self._publish(key, local, end)
 
+    def _withdraw(self, key: str) -> _ReadyPrefix:
+        prefix = self._ready.pop(key)
+        # A withdrawn insertion never reached allocation. Preserve crossings
+        # already charged to this attempt, but refund its own unused ticket.
+        for entry in chain(self._ready.values(), self._refreshing.values()):
+            entry.bypasses.discard(prefix.ticket)
+        return prefix
+
+    def repark_expired(self, remove: Callable[[Request], None]) -> None:
+        """Return deferred requests with stale HBM predictions to preparation.
+
+        Args:
+            remove: Remove one request from the restored FCFS waiting queue.
+        """
+        for key, request in self._expired.items():
+            remove(request)
+            self._refreshing[key] = self._withdraw(key)
+            # There was no allocation or LOAD. Holding the unusable suffix
+            # could exhaust the window before the gap can be filled.
+            self._release_resident(key)
+            self.preparing[key] = request
+            self._arrivals[key] = self._entered[key]
+        self._expired.clear()
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         key = str(request.request_id)
         prefix = self._ready[key]
         if prefix.attempt != request.num_preemptions:
             raise RuntimeError("Stale READY prefix")
         state = self._request_states[key]
         state.hbm_hit_tokens = num_computed_tokens
-        # Local hits can shrink between promotion and allocation. A gap
-        # invalidates the external suffix and must never trigger demand IO.
-        if num_computed_tokens < prefix.local or request.skip_reading_external_kv:
+        if request.skip_reading_external_kv or state.prefetch_failed:
             return 0, False
+        if num_computed_tokens < prefix.local:
+            # A shorter local match leaves a hole before the protected
+            # suffix. Defer without doing Store IO inside the demand probe.
+            self._expired[key] = request
+            logger.info(
+                "READY request %s rechecking HBM prefix at allocation (%d -> %d)",
+                key, prefix.local, num_computed_tokens,
+            )
+            return None, False
         tokens = prefix.end - num_computed_tokens
         return (tokens if tokens > self.load_threshold_tokens else 0), False
 
@@ -293,17 +344,18 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
 
     def update_state_after_alloc(self, request: Request, num_external_tokens: int) -> None:
         super().update_state_after_alloc(request, num_external_tokens)
-        self._ready.pop(str(request.request_id), None)
+        key = str(request.request_id)
+        self._ready.pop(key, None)
+        self._entered.pop(key, None)
 
     def request_finished(self, request_id: str) -> None:
         key = str(request_id)
         self.preparing.pop(key, None)
-        cancelled = self._ready.pop(key, None)
-        if cancelled is not None:
-            # Successful allocation already removed its entry, committing
-            # the ticket. Only cancellation before admission refunds it.
-            for entry in self._ready.values():
-                entry.bypasses.discard(cancelled.ticket)
+        self._expired.pop(key, None)
+        self._refreshing.pop(key, None)
+        self._entered.pop(key, None)
+        if key in self._ready:
+            self._withdraw(key)
         self._completed.discard(key)
         self._turn.pop(key, None)
         super().request_finished(key)
@@ -312,6 +364,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._local_prefix = None
         self._enqueue = None
         self._ready.clear()
+        self._expired.clear()
+        self._refreshing.clear()
+        self._entered.clear()
         self.preparing.clear()
         self._turn.clear()
         self._completed.clear()

@@ -475,3 +475,37 @@ def test_queued_expired_hbm_tight_window_cannot_loop():
     assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
     h.engine.request_finished("r")
     assert not h.engine._protected_count
+
+
+def _reordered_waiters():
+    h = Harness(budget=1)
+    h.add("holder")
+    for i in range(10):
+        h.add(f"r{i}")
+    h.complete(h.dispatch()["holder"].prefetch_job)
+    engine = h.engine
+    assert len(engine._capacity_waiters) == 10
+    first = min(engine._capacity_waiters, key=engine._turn.__getitem__)
+    engine._defer(first, engine._continuations[first])
+    assert next(iter(engine._capacity_waiters)) != first
+    return h, first
+
+
+def test_queued_frozen_order_before_retry_limit():
+    h, first = _reordered_waiters()
+    h.engine.request_finished("holder")
+    ordered = sorted(h.engine._capacity_waiters, key=h.engine._turn.__getitem__)
+    assert first == ordered[0]
+    assert h.engine._take_retries() == set(ordered[:8])
+
+
+def test_queued_frozen_order_when_idle_with_no_progress():
+    h, first = _reordered_waiters()
+    h.ready.clear()
+    h.engine.request_finished("holder")
+    h.store.prepare_prefetch.side_effect = lambda keys: ()
+    for _ in range(4):
+        h.engine.advance(idle=True)
+        if h.ready:
+            break
+    assert [r.request_id for r in h.ready] == [first]

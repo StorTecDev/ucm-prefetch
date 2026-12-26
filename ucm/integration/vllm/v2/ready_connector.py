@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field, replace
+from heapq import nsmallest
 from itertools import chain, count, islice
 from typing import TYPE_CHECKING
 
-from .early_prefetch import EarlyConnectorScheduler
+from .early_prefetch import _MAX_RETRIES_PER_STEP, EarlyConnectorScheduler
 from .kv_cache_spec import RestorePolicy
 
 if TYPE_CHECKING:
@@ -140,6 +141,17 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         else:
             self._completed.add(key)
 
+    def _take_retries(self) -> set[str]:
+        if not self._retry_available():
+            return set()
+        # Deferral moves a waiter to the back of the notification map, but
+        # never changes its original turn. Apply the cap after selection.
+        eligible = (
+            key for key, waiter in self._capacity_waiters.items()
+            if self._can_retry(key, waiter)
+        )
+        return set(nsmallest(_MAX_RETRIES_PER_STEP, eligible, key=self._turn.__getitem__))
+
     def _resume_turns(self, retries: set[str]) -> tuple[tuple[str, float], ...]:
         # Readiness changes are sparse. Revisit only the signalled turns in
         # frozen HRRN order, without walking every outstanding producer.
@@ -269,7 +281,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             # An oversized prefix or mutually pinned partial grants can fill
             # the window with no producer left. Never demand-read missing SSD
             # slots on the compute path. Consume the longest pinned prefix.
-            key = next(iter(self._capacity_waiters))
+            key = min(self._capacity_waiters, key=self._turn.__getitem__)
             state = self._request_states[key]
             local = self._preparation_prefix(state)
             chunk = self.spec.chunk_size

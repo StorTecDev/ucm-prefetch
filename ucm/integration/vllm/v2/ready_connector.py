@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from heapq import nsmallest
 from itertools import chain, count, islice
 from typing import TYPE_CHECKING
 
+from .connector_scheduler import JobOperation
 from .early_prefetch import _MAX_RETRIES_PER_STEP, EarlyConnectorScheduler
 from .kv_cache_spec import RestorePolicy
+from .ready_capacity import completion_safe, prefix_length
 
 if TYPE_CHECKING:
     from collections import deque
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from vllm.v1.request import Request
 
@@ -81,6 +83,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._expired: dict[str, Request] = {}
         self._refreshing: dict[str, _ReadyPrefix] = {}
         self._entered: dict[str, float] = {}
+        self._bounds: dict[str, frozenset[bytes]] = {}
         self._enqueue: Callable[[Request], None] | None = None
         self._completed: set[str] = set()
         self._sequence = count()
@@ -106,7 +109,10 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         assert self._local_prefix is not None
         # Once an unpinned HBM prediction has expired, protect the prefix
         # from the start. Another eviction cannot force a second round.
-        if str(state.request.request_id) in self._refreshing:
+        key = str(state.request.request_id)
+        if key in self._bounds:
+            return state.hbm_hit_tokens
+        if key in self._refreshing:
             return 0
         return self._local_prefix(state.request)
 
@@ -169,6 +175,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             raise RuntimeError("Cannot publish an unfinished or retired prefetch")
         assert self._enqueue is not None
         request = self.preparing.pop(key)
+        self._bounds.pop(key, None)
         # A common per-token time scale cancels in the comparison. Freeze
         # the estimate here so insertion never reprobes HBM or the Store.
         self._ready[key] = _ReadyPrefix(
@@ -234,15 +241,94 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
                 self._publish(key, state.hbm_hit_tokens, state.hbm_hit_tokens)
         return offer
 
-    def _protect_mixed_hits(self, offer: _Offer) -> None:
-        # On a refresh, pinning an old suffix outside the largest possible
-        # prefix could take the last slot from the missing leading chunk.
-        # Lookup keys are chunk-major. Only trim the speculative pin list,
-        # keeping the original offer for HRRN, grants and completion.
-        if offer.request_id in self._refreshing and len(offer.keys) > self._prefetch_budget:
-            prefix = tuple(islice(dict.fromkeys(offer.keys), self._prefetch_budget))
-            offer = replace(offer, keys=prefix)
-        super()._protect_mixed_hits(offer)
+    @property
+    def _completion_limit(self) -> int:
+        if self._early_pin_ceiling is None:
+            return self._prefetch_budget
+        return min(self._prefetch_budget, self._early_pin_ceiling)
+
+    def _match(self, state: RequestState, local: int) -> tuple[int, tuple[bytes, ...]]:
+        tokens, lower = super()._match(state, local)
+        if not tokens:
+            return 0, ()
+        key = str(state.request.request_id)
+        chunk = self.spec.chunk_size
+        start = local // chunk
+        hashes = state.chunk_hashes[start:(local + tokens) // chunk]
+        keys = lower or self._lookup_keys(hashes, RestorePolicy.FA)
+        width = len(self.shards_by_policy[RestorePolicy.FA])
+        # A changing cache may extend a lookup. Growing a claim after a
+        # partial grant would invalidate the proof used by other holders.
+        maximum = self._bounds.get(key)
+        limit = self._completion_limit
+        size = prefix_length(keys, width, limit)
+        if maximum is not None:
+            for index, block in enumerate(keys[:size * width]):
+                if block not in maximum:
+                    size = index // width
+                    break
+        tokens = (start + size) * chunk - local
+        if tokens <= self.load_threshold_tokens:
+            return 0, ()
+        self._bounds[key] = frozenset(keys[:size * width])
+        return tokens, lower[:size * width]
+
+    def _safe_prefix(self, key: str, keys: tuple[bytes, ...]) -> tuple[bytes, ...]:
+        if not keys:
+            return ()
+        capacity = self._completion_limit
+        available = capacity - self._protected_count
+        if available < len(keys):
+            fresh = set()
+            for index, block in enumerate(keys):
+                if block not in self._protection_counts:
+                    fresh.add(block)
+                    if len(fresh) > available:
+                        keys = keys[:index]
+                        break
+        if not keys or all(len(bound) <= available - len(keys) for bound in self._bounds.values()):
+            return keys
+
+        held = {
+            owner: set(self._resident_windows[owner]) for owner in self._bounds
+            if self._resident_windows.get(owner)
+        }
+        for job in self._pending_jobs.values():
+            if job.operation == JobOperation.PREFETCH and job.request_id in self._bounds:
+                held.setdefault(job.request_id, set()).update(job.prepared_job.ucm_keys)
+        current = held.get(key, set())
+
+        def safe(size: int) -> bool:
+            held[key] = current.union(keys[:size])
+            return completion_safe(capacity, self._bounds, held)
+
+        if safe(len(keys)):
+            return keys
+        # An extra pin can only preserve or reduce completion choices. A
+        # native partial grant is also safe because it is a subset.
+        lo, hi = 0, len(keys)
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if safe(mid):
+                lo = mid
+            else:
+                hi = mid
+        return keys[:lo]
+
+    def _pin_ready(self, key: str, keys: tuple[bytes, ...]) -> None:
+        super()._pin_ready(key, self._safe_prefix(key, keys))
+
+    def _candidate_windows(
+        self, request_id: str, keys: tuple[bytes, ...]
+    ) -> Iterator[tuple[bytes, ...]]:
+        for proposal in self._prefetch_windows(keys):
+            # Each yield may open a new native job. Count the actual grant
+            # before considering any subsequent candidates.
+            allowed = self._safe_prefix(request_id, proposal)
+            if allowed:
+                yield allowed
+            if len(allowed) != len(proposal):
+                return
 
     def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
         key = offer.request_id
@@ -366,6 +452,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._expired.pop(key, None)
         self._refreshing.pop(key, None)
         self._entered.pop(key, None)
+        self._bounds.pop(key, None)
         if key in self._ready:
             self._withdraw(key)
         self._completed.discard(key)
@@ -379,6 +466,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._expired.clear()
         self._refreshing.clear()
         self._entered.clear()
+        self._bounds.clear()
         self.preparing.clear()
         self._turn.clear()
         self._completed.clear()

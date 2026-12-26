@@ -238,7 +238,14 @@ def test_queued_partial_grant_rechecks_remaining_prefix():
 
 
 def test_queued_last_grant_and_last_rank_required():
-    h = Harness(budget=2, ranks=2)
+    # A complete three-block prefix fits globally, but a runnable
+    # request still owns one slot while the Store filters the first key.
+    h = Harness(budget=3, ranks=2)
+    h.add("held")
+    job = h.dispatch()["held"].prefetch_job
+    h.complete(job, 1)
+    h.complete(job)
+    h.ready.clear()
     req = h.add("a", 3)
     h.local.return_value = 0
     from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
@@ -259,6 +266,8 @@ def test_queued_last_grant_and_last_rank_required():
     h.engine.advance(idle=False)
     assert not h.ready
     h.engine.request_finished("a")
+    assert h.engine._protected_count == 1
+    h.engine.request_finished("held")
     assert not h.engine._protected_count
 
 
@@ -309,8 +318,11 @@ def test_queued_failed_prefetch_only_allows_recompute():
 
 
 def test_queued_capacity_stall_no_hidden_ssd_on_demand():
-    h = Harness(budget=1)
+    # A genuine Store refusal after a partial grant must still trigger the
+    # idle fallback. An oversized request now has a shorter bound up front.
+    h = Harness(budget=2)
     req = h.add("r", 2)
+    h.store.prepare_prefetch.side_effect = lambda keys: () if h.resident else keys[:1]
     first = h.dispatch()["r"].prefetch_job
     h.complete(first)
     assert not h.ready
@@ -509,3 +521,104 @@ def test_queued_frozen_order_when_idle_with_no_progress():
         if h.ready:
             break
     assert [r.request_id for r in h.ready] == [first]
+
+
+def test_queued_safe_partial_producer_leaves_a_completion_order():
+    h = Harness(budget=3)
+    a = h.add("a", 3)
+    b = h.add("b", 3)
+    h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    first = h.dispatch()
+    assert list(first) == ["a"]
+    assert "b" in h.engine._capacity_waiters
+    for request in (a, b):
+        for _ in range(3):
+            jobs = first if first else h.dispatch()
+            first = {}
+            assert list(jobs) == [request.request_id]
+            h.complete(jobs[request.request_id].prefetch_job)
+        assert h.ready.pop() == request
+        assert h.engine.get_num_new_matched_tokens(request, 0) == (384, False)
+        h.engine.request_finished(request.request_id)
+    assert not h.engine._protected_count
+
+
+def test_queued_oversized_prefix_is_complete_without_idle_or_suffix_pins():
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    h = Harness(budget=2)
+    req = h.add("long", 5)
+    keys = tuple(make_ucm_chunk_ids(req.hashes, group_id=0))
+    h.resident.update(keys[2:])
+    job = h.dispatch()["long"].prefetch_job
+    assert job.ucm_keys == keys[:2]
+    h.complete(job)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert set(h.engine._resident_windows["long"]) == set(keys[:2])
+
+
+def test_queued_pin_ceiling_bounds_even_a_full_l1_hit():
+    h = Harness(budget=4)
+    req = h.add("r", 3)
+    h.engine._early_pin_ceiling = 2
+    h.store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    h.engine.advance(idle=False)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.engine._protected_count == 2
+
+
+def test_queued_shared_completion_proof_matches_exhaustive_orders():
+    from itertools import permutations
+
+    from ucm.integration.vllm.v2.ready_capacity import completion_safe, prefix_length
+
+    assert prefix_length((b"x", b"y", b"x", b"z", b"a", b"b"), 2, 4) == 2
+    bounds = {"a": frozenset(b"xyz"), "b": frozenset(b"yzw"), "c": frozenset(b"zwx")}
+
+    def feasible(capacity, held, order):
+        remaining = dict(held)
+        for key in order:
+            if len(bounds[key].union(*remaining.values())) > capacity:
+                return False
+            del remaining[key]
+        return True
+
+    for values in product(range(1, 8), repeat=3):
+        held = {
+            name: {k for j, k in enumerate(sorted(bounds[name])) if mask & 1 << j}
+            for name, mask in zip(bounds, values)
+        }
+        for capacity in (2, 3, 4):
+            expected = any(feasible(capacity, held, order) for order in permutations(held))
+            assert completion_safe(capacity, bounds, held) == expected
+
+
+def test_queued_shared_holders_keep_one_charge_until_load_receipts():
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
+
+    h = Harness(budget=2, ranks=2)
+    a = h.add("a", 2, prefix="shared")
+    h.add("b", 2, prefix="shared")
+    job = h.dispatch()["a"].prefetch_job
+    h.complete(job, 1)
+    h.complete(job)
+    h.dispatch()
+    engine = h.engine
+    assert engine._protected_count == 2
+    assert set(engine._protection_counts.values()) == {2}
+    engine.request_finished("b")
+    assert set(engine._protection_counts.values()) == {1}
+    h.add("c", 2)
+    keys = engine._resident_windows["a"]
+    load = engine._track_prepared_job(
+        engine._allocate_job_id(), JobOperation.LOAD, a.request_id, keys
+    )
+    engine._handoff_load_credit("a", load)
+    engine.update_state_after_alloc(a, 0)
+    engine.request_finished("a")
+    h.complete(load)
+    assert not h.dispatch() and engine._protected_count == 2
+    h.complete(load, 1)
+    assert list(h.dispatch()) == ["c"]

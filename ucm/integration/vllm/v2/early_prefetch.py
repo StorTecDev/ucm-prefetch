@@ -693,6 +693,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         for offer in ordered:
             self._admit_offer(offer)
 
+    def _candidate_windows(
+        self, request_id: str, keys: tuple[bytes, ...]
+    ) -> Iterator[tuple[bytes, ...]]:
+        return self._prefetch_windows(keys)
+
     def _prepare_prefetch(
         self,
         request_id: str,
@@ -704,7 +709,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return False
         jobs = []
         attempted = False
-        for candidates in self._prefetch_windows(prefetch_keys):
+        for candidates in self._candidate_windows(request_id, prefetch_keys):
             attempted = True
             try:
                 accepted = self._store_scheduler.prepare_prefetch(candidates)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import nsmallest
 from itertools import chain, count, islice
 from typing import TYPE_CHECKING
@@ -318,19 +318,33 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._bounds[key] = frozenset(keys[:size * width])
         return tokens, lower[:size * width]
 
+    def _affordable_prefix(self, keys: tuple[bytes, ...]) -> tuple[bytes, ...]:
+        available = self._completion_limit - self._protected_count
+        if available >= len(keys):
+            return keys
+        fresh = set()
+        for index, block in enumerate(keys):
+            if block not in self._protection_counts:
+                fresh.add(block)
+                if len(fresh) > available:
+                    return keys[:index]
+        return keys
+
+    def _protect_mixed_hits(self, offer: _Offer) -> None:
+        if offer.lower_keys == offer.keys:
+            return
+        # The maximum claim spans future releases. Until then, a resident
+        # suffix must leave room for the earlier holes in this same prefix.
+        prefix = self._affordable_prefix(offer.keys)
+        if prefix:
+            if len(prefix) < len(offer.keys):
+                offer = replace(offer, keys=prefix)
+            super()._protect_mixed_hits(offer)
+
     def _safe_prefix(self, key: str, keys: tuple[bytes, ...]) -> tuple[bytes, ...]:
-        if not keys:
-            return ()
         capacity = self._completion_limit
         available = capacity - self._protected_count
-        if available < len(keys):
-            fresh = set()
-            for index, block in enumerate(keys):
-                if block not in self._protection_counts:
-                    fresh.add(block)
-                    if len(fresh) > available:
-                        keys = keys[:index]
-                        break
+        keys = self._affordable_prefix(keys)
         if not keys or all(len(bound) <= available - len(keys) for bound in self._bounds.values()):
             return keys
 

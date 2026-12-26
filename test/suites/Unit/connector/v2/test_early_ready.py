@@ -854,3 +854,31 @@ def test_queued_partial_hbm_expiry_preserves_frozen_turn(receipt_first):
     for metadata in resumed.values():
         h.complete(metadata.prefetch_job)
     assert not engine._turn and not engine._protected_count
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_queued_mixed_tail_yields_the_last_free_slot_to_the_head(observed):
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    h = Harness(budget=2)
+    h.add("other")
+    h.complete(h.dispatch()["other"].prefetch_job)
+    req = h.add("mixed", 2)
+    keys = tuple(make_ucm_chunk_ids(req.hashes, group_id=0))
+    h.resident.add(keys[1])
+    if observed:
+        h.engine._observer = Mock()
+        h.engine._observer.end.return_value = keys[0]
+    job = h.dispatch()["mixed"].prefetch_job
+    assert job.ucm_keys == keys[:1]
+    assert h.engine._protected_count == 2
+    h.complete(job)
+    assert h.engine._resident_windows["mixed"] == keys[:1]
+    assert not h.dispatch()
+    assert "mixed" in h.engine._capacity_waiters
+    h.engine.request_finished("other")
+    assert not h.dispatch()
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.engine._resident_windows["mixed"] == keys
+    h.engine.request_finished("mixed")
+    assert not h.engine._protected_count

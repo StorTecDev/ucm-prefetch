@@ -131,10 +131,30 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         # construction only dispatches the jobs already granted by advance().
         pass
 
+    def _resume_expired(self, key: str) -> None:
+        # A temporary HBM bypass must not turn an interrupted partial grant
+        # into a fresh HRRN arrival. Preemption starts a distinct attempt.
+        if key in self._turn:
+            self._continuations[key] = self._entered[key]
+            self._completed.add(key)
+        else:
+            self._arrivals[key] = self._entered[key]
+
     def _repin_prefetch(self, job: PendingJob) -> None:
-        super()._repin_prefetch(job)
         key = job.request_id
         state = self._request_states.get(key)
+        if key in self._after_io:
+            if state is not None and state.prefetch_job_id is None:
+                self._after_io.remove(key)
+                self._resume_expired(key)
+            return
+        if key in self._arrivals or (
+            key in self._refreshing and key in self._completed and key not in self._bounds
+        ):
+            # Other parts of a retired plan can close in this same callback.
+            # No new protection until the fresh contiguous lookup.
+            return
+        super()._repin_prefetch(job)
         # The parent has closed the Store windows and retired all parts of
         # this callback. Multiple ranks/parts must cause just one recheck.
         if (
@@ -143,13 +163,6 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             or key not in self.preparing
             or state.prefetch_job_id is not None
         ):
-            return
-        if key in self._after_io:
-            self._after_io.remove(key)
-            self._arrivals[key] = self._entered[key]
-            return
-        if key in self._arrivals:
-            # Several parts can close together after a repark.
             return
         end = self._prefetch_ends.get(key)
         if state.prefetch_failed:
@@ -204,7 +217,8 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         if previous is not None:
             self._ready[key].bypasses.update(previous.bypasses)
         self._enqueue(request)
-        self._turn.pop(key, None)
+        if not hbm_only:
+            self._turn.pop(key, None)
         self._completed.discard(key)
 
     def ready_position(
@@ -477,7 +491,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             if self._request_states[key].prefetch_job_id is not None:
                 self._after_io.add(key)
             else:
-                self._arrivals[key] = self._entered[key]
+                self._resume_expired(key)
         self._expired.clear()
 
     def get_num_new_matched_tokens(
@@ -516,6 +530,7 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         super().update_state_after_alloc(request, num_external_tokens)
         key = str(request.request_id)
         self._ready.pop(key, None)
+        self._turn.pop(key, None)
         self._entered.pop(key, None)
 
     def request_finished(self, request_id: str) -> None:

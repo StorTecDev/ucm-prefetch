@@ -821,3 +821,36 @@ def test_queued_proof_rejects_mixed_pin_that_strands_both_readers():
     h.engine.request_finished("b")
     h.engine.request_finished("a")
     assert not h.engine._protected_count
+
+
+@pytest.mark.parametrize("receipt_first", [True, False])
+def test_queued_partial_hbm_expiry_preserves_frozen_turn(receipt_first):
+    h = Harness(budget=3)
+    req = h.add("r", 3)
+    engine = h.engine
+    h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    job = h.dispatch()["r"].prefetch_job
+    turn = engine._turn["r"]
+    age = engine._continuations["r"]
+    h.local.return_value = 384
+    engine.advance(idle=False, model_advanced=True)
+    assert h.ready == [req]
+    if receipt_first:
+        h.complete(job)
+    assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    engine.repark_expired(h.ready.remove)
+    if not receipt_first:
+        h.complete(job)
+    assert engine._continuations["r"] == age
+    assert engine._turn["r"] == turn
+    assert "r" not in engine._arrivals
+    h.local.return_value = 0
+    h.add("late")
+    resumed = h.dispatch()
+    assert next(iter(resumed)) == "r"
+    assert engine._turn["r"] == turn
+    for key in ("r", "late"):
+        engine.request_finished(key)
+    for metadata in resumed.values():
+        h.complete(metadata.prefetch_job)
+    assert not engine._turn and not engine._protected_count

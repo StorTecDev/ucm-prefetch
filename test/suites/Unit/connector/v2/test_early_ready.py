@@ -12,7 +12,7 @@ pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
 class Harness:
     """Use the native key planner and rank receipts with controllable SSD latency."""
 
-    def __init__(self, *, ranks=1, budget=64):
+    def __init__(self, *, ranks=1, budget=64, config=None):
         from ucm.integration.vllm.v2.kv_cache_spec import (
             RestorePolicy,
             UCMKVCacheGroupSpec,
@@ -24,7 +24,7 @@ class Harness:
         context = NS(
             spec=UCMKVCacheSpec((UCMKVCacheGroupSpec(0, 128, frozenset()),), 128, "npu"),
             parallel_topology=ParallelTopology(pcp_size=ranks),
-            launch_config={},
+            launch_config=config or {},
             fingerprint="test",
             num_hash_lookahead_tokens=0,
             use_prefetch=True,
@@ -97,6 +97,86 @@ def test_queued_mean_ttft_matches_exhaustive_insertion():
                 best = min(totals)
                 expected = max(i for i, value in enumerate(totals) if value == best)
                 assert _minimum_mean_ttft_position(iter(waiting), incoming) == expected
+
+
+def test_queued_capped_gaps_match_constrained_exhaustive_insertion():
+    from ucm.integration.vllm.v2.ready_connector import _minimum_mean_ttft_position
+
+    for length in range(6):
+        for costs in product((1, 3, 8), repeat=length):
+            for blocked in product((False, True), repeat=length):
+                for incoming in (1, 2, 5, 9):
+                    allowed = [i for i in range(length + 1) if not any(blocked[i:])]
+                    expected = min(
+                        allowed,
+                        key=lambda i: (
+                            sum(accumulate(costs[:i] + (incoming,) + costs[i:])), -i
+                        ),
+                    )
+                    waiting = (None if stop else p for p, stop in zip(costs, blocked))
+                    assert _minimum_mean_ttft_position(waiting, incoming) == expected
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "8"])
+def test_queued_invalid_bypass_limit(limit):
+    with pytest.raises(ValueError, match="early_ready_max_bypasses"):
+        Harness(config={"early_ready_max_bypasses": limit})
+
+
+def _ready_queue(h):
+    from collections import deque
+
+    waiting = deque()
+    h.engine.bind_queues(h.local, lambda req: h.engine.insert_ready(req, waiting))
+    h.store.lookup_on_prefix.side_effect = lambda keys: (-1, False)
+    return waiting
+
+
+def test_queued_eight_bypasses_protect_each_crossed_request():
+    h = Harness()
+    waiting = _ready_queue(h)
+    a = h.add("a", 5)
+    b = h.add("b", 7)
+    h.dispatch()
+    short = [h.add(f"s{i}") for i in range(9)]
+    h.dispatch()
+    assert list(waiting) == [*short[:8], a, b, short[8]]
+    # Allocation commits the crossing, even when the short request later ends.
+    for req in short[:8]:
+        assert waiting.popleft() is req
+        h.engine.update_state_after_alloc(req, 0)
+        h.engine.request_finished(req.request_id)
+    c = h.add("c", 6)
+    h.dispatch()
+    assert list(waiting) == [a, b, short[8], c]
+
+
+def test_queued_refund_on_cancel_and_fresh_budget_on_reentry():
+    h = Harness(config={"early_ready_max_bypasses": 1})
+    waiting = _ready_queue(h)
+    a = h.add("a", 5)
+    x = h.add("x", 2)
+    h.dispatch()
+    assert list(waiting) == [x, a]
+    waiting.remove(x)
+    h.engine.request_finished("x")
+    y = h.add("y", 3)
+    h.dispatch()
+    assert list(waiting) == [y, a]
+    for _ in range(3):
+        assert h.engine.get_num_new_matched_tokens(y, 0) == (0, False)
+    z = h.add("z", 1)
+    h.dispatch()
+    assert list(waiting) == [y, a, z]
+    for req in (y, a):
+        assert waiting.popleft() is req
+        h.engine.update_state_after_alloc(req, 0)
+    a.num_preemptions += 1
+    h.engine.park(a)
+    h.dispatch()
+    fresh = h.add("fresh", 2)
+    h.dispatch()
+    assert list(waiting) == [z, fresh, a]
 
 
 def test_queued_insertion_uses_suffix_without_rescanning_store():

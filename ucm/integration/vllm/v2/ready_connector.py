@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
-from itertools import count
+from dataclasses import dataclass, field
+from itertools import count, islice
 from typing import TYPE_CHECKING
 
 from .early_prefetch import EarlyConnectorScheduler
 from .kv_cache_spec import RestorePolicy
 
 if TYPE_CHECKING:
+    from collections import deque
     from collections.abc import Callable, Iterable
 
     from vllm.v1.request import Request
@@ -23,11 +24,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _minimum_mean_ttft_position(waiting: Iterable[int], incoming: int) -> int:
+def _minimum_mean_ttft_position(waiting: Iterable[int | None], incoming: int) -> int:
     """Minimize estimated mean TTFT with one stable insertion.
 
     Args:
-        waiting: Estimated service costs in current READY order.
+        waiting: Estimated service costs in READY order, with None marking
+            a request whose bypass budget is exhausted.
         incoming: Estimated service cost of the newly eligible request.
 
     Returns:
@@ -38,6 +40,12 @@ def _minimum_mean_ttft_position(waiting: Iterable[int], incoming: int) -> int:
     # request the newcomer's cost. Prefix sums cover all gaps in one pass.
     delta = best_delta = position = 0
     for index, cost in enumerate(waiting, start=1):
+        if cost is None:
+            # All earlier gaps are illegal. The prefix contributes the same
+            # cost to every remaining gap, so restart at this boundary.
+            delta = best_delta = 0
+            position = index
+            continue
         delta += cost - incoming
         if delta <= best_delta:
             best_delta = delta
@@ -53,6 +61,10 @@ class _ReadyPrefix:
     local: int
     end: int
     remaining_tokens: int
+    # Tickets never retain a request or its KV. A new attempt must not
+    # refund a committed bypass from a previous use of the same request ID.
+    ticket: object = field(default_factory=object, repr=False, compare=False)
+    bypasses: set[object] = field(default_factory=set, repr=False, compare=False)
 
 
 class ReadyConnectorScheduler(EarlyConnectorScheduler):
@@ -60,6 +72,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.max_bypasses = self.context.launch_config.get("early_ready_max_bypasses", 8)
+        if type(self.max_bypasses) is not int or self.max_bypasses < 1:
+            raise ValueError("early_ready_max_bypasses must be a positive integer")
         self.preparing: dict[str, Request] = {}
         self._ready: dict[str, _ReadyPrefix] = {}
         self._enqueue: Callable[[Request], None] | None = None
@@ -146,12 +161,25 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
 
     def ready_position(self, request: Request, waiting: Iterable[Request]) -> int:
         """Select a gap using only the current READY snapshots."""
+        entries = (self._ready[str(queued.request_id)] for queued in waiting)
         costs = (
-            self._ready[str(queued.request_id)].remaining_tokens for queued in waiting
+            entry.remaining_tokens if len(entry.bypasses) < self.max_bypasses else None
+            for entry in entries
         )
         return _minimum_mean_ttft_position(
             costs, self._ready[str(request.request_id)].remaining_tokens
         )
+
+    def insert_ready(self, request: Request, waiting: deque[Request]) -> None:
+        """Insert at the best legal gap and reserve each actual crossing."""
+        position = self.ready_position(request, waiting)
+        crossed = len(waiting) - position
+        ticket = self._ready[str(request.request_id)].ticket
+        waiting.insert(position, request)
+        # Several completions can arrive before the next allocation. Reserve
+        # immediately so they cannot all spend the last bypass of one request.
+        for queued in islice(reversed(waiting), crossed):
+            self._ready[str(queued.request_id)].bypasses.add(ticket)
 
     def _covered(self, state: RequestState, end: int) -> bool:
         chunk = self.spec.chunk_size
@@ -270,7 +298,12 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
     def request_finished(self, request_id: str) -> None:
         key = str(request_id)
         self.preparing.pop(key, None)
-        self._ready.pop(key, None)
+        cancelled = self._ready.pop(key, None)
+        if cancelled is not None:
+            # Successful allocation already removed its entry, committing
+            # the ticket. Only cancellation before admission refunds it.
+            for entry in self._ready.values():
+                entry.bypasses.discard(cancelled.ticket)
         self._completed.discard(key)
         self._turn.pop(key, None)
         super().request_finished(key)

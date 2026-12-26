@@ -44,7 +44,7 @@ class EarlyScheduler(Scheduler):
     def _enqueue_ready(self, request: Request) -> None:
         queue = self.waiting
         assert isinstance(queue, FCFSRequestQueue)
-        queue.insert(self._early.ready_position(request, queue), request)
+        self._early.insert_ready(request, queue)
         if not self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.discard(request)
 

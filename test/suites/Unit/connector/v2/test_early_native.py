@@ -418,7 +418,19 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if queued:
             from vllm.v1.request import RequestStatus
 
-            if not normal:
+            if normal:
+                # Nine completions between model steps must not all spend
+                # the same request's eight available bypasses.
+                misses = [request(f"miss-{i}", 16, i + 10) for i in range(9)]
+                for miss in misses:
+                    scheduler.add_request(miss)
+                engine.advance(idle=False)
+                assert list(scheduler.waiting) == [*misses[:8], pending, misses[8]]
+                scheduler.finish_requests(
+                    [miss.request_id for miss in misses], RequestStatus.FINISHED_ABORTED
+                )
+                assert not engine._ready["candidate"].bypasses
+            else:
                 assert not engine._protected_count
                 scheduler.running.remove(pending)
                 scheduler._preempt_request(pending, time.monotonic())

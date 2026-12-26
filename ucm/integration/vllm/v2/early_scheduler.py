@@ -39,6 +39,7 @@ class EarlyScheduler(Scheduler):
         ):
             raise ValueError("READY admission requires synchronous FCFS and full prefix hits")
         self._early = connector
+        self._model_advanced = False
         connector.bind_queues(self._local_prefix, self._enqueue_ready)
 
     def _enqueue_ready(self, request: Request) -> None:
@@ -83,8 +84,9 @@ class EarlyScheduler(Scheduler):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self._pause_state == PauseState.UNPAUSED:
             idle = not (self.running or self.waiting or self.kv_holding_waiting)
-            self._early.advance(idle=idle)
+            self._early.advance(idle=idle, model_advanced=self._model_advanced)
         output = super().schedule(throttle_prefills=throttle_prefills)
         # Only now has vLLM restored the skipped requests to its FCFS queue.
+        self._model_advanced = bool(output.num_scheduled_tokens)
         self._early.repark_expired(self.waiting.remove_request)
         return output

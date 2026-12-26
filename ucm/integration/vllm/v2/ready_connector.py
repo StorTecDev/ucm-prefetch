@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from heapq import nsmallest
 from itertools import chain, count, islice
@@ -83,6 +84,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._expired: dict[str, Request] = {}
         self._refreshing: dict[str, _ReadyPrefix] = {}
         self._entered: dict[str, float] = {}
+        self._hbm_probes: OrderedDict[str, None] = OrderedDict()
+        self._after_io: set[str] = set()
+        self._probes_left = 0
         self._bounds: dict[str, frozenset[bytes]] = {}
         self._enqueue: Callable[[Request], None] | None = None
         self._completed: set[str] = set()
@@ -104,6 +108,11 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             raise RuntimeError("Duplicate waiting request")
         self.preparing[key] = request
         self._entered[key] = self._arrivals.setdefault(key, time.monotonic())
+        if self._request_states[key].prefetch_job_id is not None:
+            # A previous allocation could bypass an unfinished SSD job.
+            # Its preemption cannot overwrite the outstanding job marker.
+            self._after_io.add(key)
+            self._arrivals.pop(key)
 
     def _preparation_prefix(self, state: RequestState) -> int:
         assert self._local_prefix is not None
@@ -133,6 +142,13 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             or key not in self.preparing
             or state.prefetch_job_id is not None
         ):
+            return
+        if key in self._after_io:
+            self._after_io.remove(key)
+            self._arrivals[key] = self._entered[key]
+            return
+        if key in self._arrivals:
+            # Several parts can close together after a repark.
             return
         end = self._prefetch_ends.get(key)
         if state.prefetch_failed:
@@ -169,12 +185,14 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             if key in self._continuations
         )
 
-    def _publish(self, key: str, local: int, end: int) -> None:
+    def _publish(self, key: str, local: int, end: int, *, hbm_only: bool = False) -> None:
         state = self._request_states[key]
-        if state.prefetch_job_id is not None or state.finished:
+        independent = hbm_only and local == end and local > 0
+        if state.finished or (state.prefetch_job_id is not None and not independent):
             raise RuntimeError("Cannot publish an unfinished or retired prefetch")
         assert self._enqueue is not None
         request = self.preparing.pop(key)
+        self._hbm_probes.pop(key, None)
         self._bounds.pop(key, None)
         # A common per-token time scale cancels in the comparison. Freeze
         # the estimate here so insertion never reprobes HBM or the Store.
@@ -232,6 +250,8 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             self._refresh_attempt(state)
             self._publish(key, 0, 0)
             return None
+        if key not in self._refreshing:
+            self._hbm_probes[key] = None
         offer = super()._offer(key, entered, rank=rank)
         if offer is None and key not in self._ready:
             if key in self._capacity_waiters:
@@ -247,8 +267,9 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             return self._prefetch_budget
         return min(self._prefetch_budget, self._early_pin_ceiling)
 
-    def _match(self, state: RequestState, local: int) -> tuple[int, tuple[bytes, ...]]:
-        tokens, lower = super()._match(state, local)
+    def _match_preparation(self, state: RequestState) -> tuple[int, tuple[bytes, ...]]:
+        local = self._preparation_prefix(state)
+        tokens, lower = self._match(state, local)
         if not tokens:
             return 0, ()
         key = str(state.request.request_id)
@@ -343,16 +364,54 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             local = self._request_states[key].hbm_hit_tokens
             self._publish(key, local, local)
 
-    def advance(self, *, idle: bool) -> None:
+    def _probe_hbm(self) -> None:
+        # Rotate only a bounded sample of existing attempts. Probes do not
+        # consume retry turns or change the pinned prefix of a live SSD job.
+        assert self._local_prefix is not None
+        count = min(len(self._hbm_probes), _MAX_RETRIES_PER_STEP, self._probes_left)
+        self._probes_left -= count
+        for _ in range(count):
+            key = next(iter(self._hbm_probes))
+            self._hbm_probes.move_to_end(key)
+            state = self._request_states[key]
+            request = state.request
+            if (
+                state.finished
+                or state.prefetch_failed
+                or state.num_preemptions != request.num_preemptions
+                or request.skip_reading_external_kv
+            ):
+                continue
+            local = self._local_prefix(request)
+            before = state.hbm_hit_tokens
+            if local <= before:
+                continue
+            try:
+                if not self._covered_by_hbm(request, local):
+                    continue
+            finally:
+                state.hbm_hit_tokens = before
+            self._stop_waiting(key)
+            # Keep existing references through allocation. No additional
+            # pins are required when the independent SSD receipt arrives.
+            self._resident_since.pop(key, None)
+            self._publish(key, local, local, hbm_only=True)
+
+    def advance(self, *, idle: bool, model_advanced: bool = False) -> None:
         """Publish only complete protected ranges or explicit recompute plans.
 
         Args:
             idle: No other request can release capacity through computation.
+            model_advanced: The previous model step could have extended HBM hits.
         """
         if not self.preparing:
             return
         if not self._cache_windows or not self._prefetch_budget:
             raise ValueError("READY scheduling requires Cache and Posix with a prefetch window")
+        if model_advanced:
+            self._probes_left = len(self._hbm_probes)
+        if self._hbm_probes and self._probes_left:
+            self._probe_hbm()
         if self._arrivals or self._completed or self._retry_available():
             self.prepare_waiting(retry_capacity=True)
 
@@ -405,7 +464,10 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
             # could exhaust the window before the gap can be filled.
             self._release_resident(key)
             self.preparing[key] = request
-            self._arrivals[key] = self._entered[key]
+            if self._request_states[key].prefetch_job_id is not None:
+                self._after_io.add(key)
+            else:
+                self._arrivals[key] = self._entered[key]
         self._expired.clear()
 
     def get_num_new_matched_tokens(
@@ -450,6 +512,8 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         key = str(request_id)
         self.preparing.pop(key, None)
         self._expired.pop(key, None)
+        self._hbm_probes.pop(key, None)
+        self._after_io.discard(key)
         self._refreshing.pop(key, None)
         self._entered.pop(key, None)
         self._bounds.pop(key, None)
@@ -464,6 +528,8 @@ class ReadyConnectorScheduler(EarlyConnectorScheduler):
         self._enqueue = None
         self._ready.clear()
         self._expired.clear()
+        self._hbm_probes.clear()
+        self._after_io.clear()
         self._refreshing.clear()
         self._entered.clear()
         self._bounds.clear()

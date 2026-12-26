@@ -622,3 +622,87 @@ def test_queued_shared_holders_keep_one_charge_until_load_receipts():
     assert not h.dispatch() and engine._protected_count == 2
     h.complete(load, 1)
     assert list(h.dispatch()) == ["c"]
+
+
+def test_queued_hbm_bypass_does_not_retire_a_live_producer():
+    h = Harness(ranks=2)
+    req = h.add("r", 2)
+    job = h.dispatch()["r"].prefetch_job
+    h.local.return_value = 256
+    h.engine.advance(idle=False, model_advanced=True)
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 256) == (0, False)
+    h.engine.update_state_after_alloc(req, 0)
+    h.engine.request_finished("r")
+    assert h.engine._protected_count == 2
+    h.complete(job, 1)
+    assert h.engine._protected_count == 2
+    h.complete(job)
+    assert not h.engine._protected_count
+    assert h.ready == [req]
+    assert not h.engine._request_states
+    assert h.store.finish_prefetch.call_count == 1
+
+
+@pytest.mark.parametrize("preempted", [False, True])
+def test_queued_hbm_bypass_revalidated_while_previous_read_is_active(preempted):
+    h = Harness(ranks=2)
+    req = h.add("r", 2)
+    job = h.dispatch()["r"].prefetch_job
+    h.local.return_value = 256
+    h.engine.advance(idle=False, model_advanced=True)
+    assert h.ready == [req]
+    h.local.return_value = 0
+    if preempted:
+        h.ready.remove(req)
+        h.engine.update_state_after_alloc(req, 0)
+        req.num_preemptions += 1
+        h.engine.park(req)
+    else:
+        assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+        h.engine.repark_expired(h.ready.remove)
+    assert not h.dispatch() and not h.ready
+    h.complete(job)
+    assert not h.dispatch() and not h.ready
+    assert h.engine._protected_count == 2
+    h.complete(job, 1)
+    assert not h.dispatch()
+    assert h.ready == [req]
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    h.store.prepare_prefetch.assert_called_once()
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+def test_queued_hbm_probe_is_bounded_and_preserves_a_shorter_lookup():
+    h = Harness(budget=64)
+    requests = [h.add(str(i), 2) for i in range(21)]
+    jobs = h.dispatch()
+    h.local.reset_mock()
+    h.local.return_value = 128
+    h.engine.advance(idle=False, model_advanced=True)
+    assert 0 < h.local.call_count <= 8 and not h.ready
+    h.local.return_value = 256
+    for _ in range(3):
+        h.engine.advance(idle=False, model_advanced=True)
+    assert len(h.ready) == len(requests)
+    for req in requests:
+        h.engine.request_finished(req.request_id)
+        h.complete(jobs[req.request_id].prefetch_job)
+    assert not h.engine._protected_count and not h.engine._pending_jobs
+
+
+def test_queued_hbm_covers_external_end_but_not_newly_published_suffix():
+    h = Harness()
+    req = h.add("r", 3)
+    h.store.lookup_on_prefix.side_effect = lambda keys: (min(len(keys), 2) - 1, True)
+    job = h.dispatch()["r"].prefetch_job
+    h.local.return_value = 256
+    h.engine.advance(idle=False, model_advanced=True)
+    assert not h.ready
+    assert h.engine._request_states["r"].hbm_hit_tokens == 0
+    h.store.lookup_on_prefix.side_effect = lambda keys: (-1, False)
+    h.engine.advance(idle=False, model_advanced=True)
+    assert h.ready == [req]
+    h.complete(job)
+    assert h.ready == [req] and not h.engine._protected_count

@@ -429,6 +429,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def _preparation_prefix(self, state: RequestState) -> int:
         return state.request.num_computed_tokens
 
+    def _match_preparation(self, state: RequestState) -> tuple[int, tuple[bytes, ...]]:
+        return self._match(state, self._preparation_prefix(state))
+
     def _offer(
         self, key: str, entered: float, *, rank: bool = False
     ) -> _Offer | None:
@@ -443,7 +446,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         active = observer is not None and observer.begin()
         lower = None
         try:
-            tokens, keys = self._match(state, self._preparation_prefix(state))
+            tokens, keys = self._match_preparation(state)
         finally:
             if active:
                 lower = observer.end()

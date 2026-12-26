@@ -21,7 +21,8 @@ pytestmark = [
 
 
 def _make_scheduler(
-    path, *, prefetch=None, layerwise=True, early=True, single_slot=False
+    path, *, prefetch=None, layerwise=True, early=True,
+    single_slot=False, queued=False,
 ):
     import torch
     from transformers import LlamaConfig
@@ -42,6 +43,8 @@ def _make_scheduler(
         compute_layout_strides,
     )
     from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from ucm.integration.vllm.v2.early_scheduler import EarlyScheduler
 
     assert current_platform.device_type == "cpu"
     LlamaConfig(
@@ -92,6 +95,7 @@ def _make_scheduler(
         max_model_len=512,
         enable_chunked_prefill=True,
         async_scheduling=False,
+        scheduler_cls=EarlyScheduler if queued else None,
         watermark=0.0,
     )
     cache = CacheConfig(block_size=16, enable_prefix_caching=True)
@@ -209,10 +213,24 @@ def _complete_step(worker, engine, group, meta):
 
 
 @pytest.mark.parametrize(
-    "mode",
-    ["early", "retry", "shared_retry", "bulk", "demand", "bulk_demand", "standard"],
+    ("normal", "candidate", "admitted", "mode"),
+    [
+        (0, 80, False, "early"),
+        (0, 48, False, "queued"),
+        (0, 80, False, "queued"),
+        (0, 80, False, "expired_hbm"),
+        (0, 80, False, "bypass_expiry"),
+        (0, 80, False, "resident_tail"),
+        (32, 80, False, "queued"),
+        (0, 80, False, "retry"),
+        (0, 80, False, "shared_retry"),
+        (0, 80, False, "bulk"),
+        (0, 80, True, "demand"),
+        (0, 80, True, "bulk_demand"),
+        (0, 80, False, "standard"),
+    ],
 )
-def test_native_prefetch_and_demand_transfer(tmp_path, mode):
+def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mode):
     import torch
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
     from vllm.sampling_params import SamplingParams
@@ -231,6 +249,7 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
     )
     from ucm.integration.vllm.v2.runtime import ParallelRank, make_ucm_chunk_ids
 
+    queued = mode in ("queued", "expired_hbm", "bypass_expiry", "resident_tail")
     retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
     scheduler = _make_scheduler(
@@ -238,7 +257,8 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
         prefetch=None if mode == "early" else prefetch,
         layerwise=not mode.startswith("bulk"),
         early=mode != "standard",
-        single_slot=retry_capacity,
+        single_slot=retry_capacity or mode == "resident_tail",
+        queued=queued,
     )
     layout = scheduler.kv_cache_config
     group = layout.kv_cache_groups[0]
@@ -257,8 +277,7 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
             block_hasher=get_request_block_hasher(16, sha256),
         )
 
-    pending = request("consumer", 80, 9)
-    remaining = pending.num_tokens - 32
+    pending = request("candidate", candidate, 9)
     keys = make_ucm_chunk_ids(engine._chunk_hasher(pending)[:2], group_id=0)
     size = 2 * group.kv_cache_spec.page_size_bytes
     producer = request("producer", 17, 9 if mode == "shared_retry" else 7)
@@ -266,13 +285,15 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
     seed = keys + tuple(producer_keys) if mode == "retry" else keys
     source = _seed_lower_tier(ctx, seed, size)[: len(keys) * size]
     tensors = allocate_kv_cache(layout, torch.device("cpu"), KVCacheLayout.LBHNC)
-    scheduler_cls, worker_cls = _select_components(ctx)
+    scheduler_cls, worker_cls = _select_components(
+        ctx, type(scheduler) if queued else None, "fail"
+    )
     assert type(engine) is scheduler_cls
     assert scheduler.connector.may_load_async(pending) is False
     assert ctx.use_prefetch is prefetch
     if not prefetch or mode == "standard":
         assert scheduler_cls is UCMConnectorScheduler
-    if mode == "early" or retry_capacity:
+    if mode == "early" or retry_capacity or queued:
         assert worker_cls is EarlyConnectorWorker
     elif mode == "bulk":
         assert worker_cls is EarlyPrefetchWorker
@@ -291,19 +312,45 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
         if retry_capacity:
             engine.on_new_request(producer)
+        if mode == "resident_tail":
+            from ucm.integration.vllm.v2.store_client import PreparedJob
+
+            # A resident suffix must not consume the sole protection slot
+            # needed to fetch the missing head of a contiguous prefix.
+            store = engine._store_scheduler
+            tail = store.prepare_prefetch(keys[1:])
+            assert tuple(tail) == keys[1:]
+            io = worker._store_worker
+            io.wait(io.prefetch(PreparedJob(100, tail)))
+            store.finish_prefetch(tail, True)
+            assert store.lookup_on_prefix(keys[1:]) == (0, False)
+            assert store.lookup_on_prefix(keys[:1]) == (0, True)
         scheduler.add_request(pending)
+        if mode == "expired_hbm":
+            # Only the speculative probe sees the cached predecessor. Actual
+            # allocation uses the empty KV manager and the real SSD fixture.
+            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            stale = scheduler.schedule()
+            assert not stale.num_scheduled_tokens
+            assert pending in scheduler.deferred_waiting
+            assert not scheduler.waiting and not engine._ready
+            assert list(engine.preparing) == ["candidate"]
+            assert engine.has_pending_push_work()
+            assert not engine._pending_jobs
+            assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
+            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
         if retry_capacity:
             assert not (tmp_path / ".ucm_read_leases").exists()
             empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
             first = engine.build_connector_meta(empty)
             assert list(first.requests) == ["producer"]
             assert first.requests["producer"].prefetch_job.ucm_keys == tuple(producer_keys)
-            assert "consumer" in engine._capacity_waiters
+            assert "candidate" in engine._capacity_waiters
             engine.request_finished("producer")
             _complete_step(worker, engine, group, first)
             retry = engine.build_connector_meta(empty)
             if mode == "retry":
-                assert retry.requests["consumer"].prefetch_job.ucm_keys == keys[:1]
+                assert retry.requests["candidate"].prefetch_job.ucm_keys == keys[:1]
                 assert (engine._retry_attempts, engine._retry_grants) == (1, 1)
                 _complete_step(worker, engine, group, retry)
             else:
@@ -311,42 +358,128 @@ def test_native_prefetch_and_demand_transfer(tmp_path, mode):
                 # The private suffix must be left to demand, not prefetched twice.
                 assert not retry.requests
                 assert (engine._retry_attempts, engine._retry_grants) == (1, 0)
-            assert engine._resident_windows["consumer"] == keys[:1]
+            assert engine._resident_windows["candidate"] == keys[:1]
             assert not engine._reserved_prefetch
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
             demand = scheduler.schedule()
-            assert demand.num_scheduled_tokens == {"consumer": remaining}
+            assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
             assert engine._protected_count == 1
             assert not next(engine._prefetch_windows((b"extra",)), ())
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
             assert next(engine._prefetch_windows((b"extra",)), ()) == (b"extra",)
             assert not engine._load_credits
-            plan = demand.kv_connector_metadata.requests["consumer"].load_plans[0]
+            plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
             _verify_layers(worker, plan, keys, size, source)
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
             assert not engine._protection_counts
             assert not engine._capacity_waiters
             assert not (tmp_path / ".ucm_read_leases").exists()
             return
+        if normal:
+            scheduler.add_request(request("normal", normal, 5))
         output = scheduler.schedule()
-        expected = {} if prefetch else {"consumer": remaining}
+        expected = {"normal": normal} if normal else {}
+        if admitted:
+            expected["candidate"] = candidate - 32
         assert output.num_scheduled_tokens == expected
-        assert list(scheduler.waiting) == ([pending] if prefetch else [])
+        assert list(scheduler.waiting) == ([] if admitted or queued else [pending])
+        if queued:
+            assert list(engine.preparing) == ["candidate"]
+            assert scheduler.get_request_counts() == (int(bool(normal)), 1)
+            assert not engine._ready
         meta = output.kv_connector_metadata
-        entry = meta.requests["consumer"]
+        entry = meta.requests["candidate"]
         assert (entry.prefetch_job is not None) is prefetch
-        assert bool(entry.load_plans) is not prefetch
+        assert bool(entry.load_plans) is admitted
+        if mode == "resident_tail":
+            assert engine._completion_limit == 1
+            assert entry.prefetch_job.ucm_keys == keys[:1]
+            assert engine._protected_count == 1
+            _complete_step(worker, engine, group, meta)
+            assert engine._resident_windows["candidate"] == keys[:1]
+            assert list(scheduler.waiting) == [pending]
+            demand = scheduler.schedule()
+            assert demand.num_scheduled_tokens == {"candidate": candidate - 16}
+            assert engine._protected_count == 1
+            plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
+            assert tuple(plan.all_ucm_keys) == keys[:1]
+            _complete_step(worker, engine, group, demand.kv_connector_metadata)
+            _verify_layers(worker, plan, keys[:1], size, source[:size])
+            assert not engine._protected_count and not engine._load_credits
+            return
+        if mode == "bypass_expiry":
+            # Drop the speculative hit at allocation while the original
+            # SSD job still owns both slots. Its receipt must be consumed.
+            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            engine.advance(idle=False, model_advanced=True)
+            assert list(scheduler.waiting) == [pending]
+            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
+            retracted = scheduler.schedule()
+            assert not retracted.num_scheduled_tokens
+            assert not scheduler.waiting and pending in scheduler.deferred_waiting
+            assert engine._protected_count == len(keys)
+        if queued and not normal:
+            # All three prefills fit the 128-token budget. Giving the
+            # candidate an earlier gap cannot save a completion step.
+            later = request("later", 16, 3)
+            longer = request("longer", 64, 4)
+            scheduler.add_request(later)
+            scheduler.add_request(longer)
+            engine.advance(idle=True)
+            assert list(scheduler.waiting) == [later, longer]
+            ready_order = [later, longer, pending]
         _complete_step(worker, engine, group, meta)
+        if mode == "bypass_expiry":
+            engine.advance(idle=False)
+        if queued:
+            assert not engine.preparing
+            assert list(scheduler.waiting) == ([pending] if normal else ready_order)
+            assert pending not in scheduler.deferred_waiting
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
-        if prefetch:
+        if not normal and prefetch:
             # An async prefetch may be the only work in the first step.
             second = scheduler.schedule()
-            assert second.num_scheduled_tokens == {"consumer": remaining}
+            expected = {"candidate": candidate - 32}
+            if queued:
+                expected["later"] = 16
+                expected["longer"] = 64
+                assert list(second.num_scheduled_tokens) == [
+                    req.request_id for req in ready_order
+                ]
+            assert second.num_scheduled_tokens == expected
             meta = second.kv_connector_metadata
-            entry = meta.requests["consumer"]
+            entry = meta.requests["candidate"]
             assert entry.prefetch_job is None
             _complete_step(worker, engine, group, meta)
-        _verify_layers(worker, entry.load_plans[0], keys, size, source)
+        if admitted or not normal:
+            _verify_layers(worker, entry.load_plans[0], keys, size, source)
+        if queued:
+            from vllm.v1.request import RequestStatus
+
+            if normal:
+                # Nine completions between model steps must not all spend
+                # the same request's eight available bypasses.
+                # Use a tight per-step budget so shorter requests really
+                # do finish earlier by crossing this multi-step prefill.
+                scheduler.max_num_scheduled_tokens = 16
+                misses = [request(f"miss-{i}", 16, i + 10) for i in range(9)]
+                for miss in misses:
+                    scheduler.add_request(miss)
+                engine.advance(idle=False)
+                assert list(scheduler.waiting) == [*misses[:8], pending, misses[8]]
+                scheduler.finish_requests(
+                    [miss.request_id for miss in misses], RequestStatus.FINISHED_ABORTED
+                )
+                assert not engine._ready["candidate"].bypasses
+            else:
+                assert not engine._protected_count
+                scheduler.running.remove(pending)
+                scheduler._preempt_request(pending, time.monotonic())
+                assert pending.request_id in engine.preparing
+                assert pending not in scheduler.waiting
+            scheduler.finish_requests("candidate", RequestStatus.FINISHED_ABORTED)
+            assert not engine._protected_count and not engine._ready
+            assert not engine.preparing and not scheduler.waiting
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()

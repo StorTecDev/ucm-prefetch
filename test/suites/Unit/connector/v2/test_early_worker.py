@@ -155,6 +155,7 @@ def test_adapter_constructs_only_the_layer_window_worker(monkeypatch):
         spec=SimpleNamespace(groups=(SimpleNamespace(restore_policy=RestorePolicy.FA),)),
     )
     cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(scheduler_cls=None),
         kv_transfer_config=SimpleNamespace(kv_load_failure_policy="fail"),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(num_hidden_layers=3)
@@ -224,3 +225,30 @@ def test_adapter_example_enables_early():
         EarlyConnectorScheduler,
         EarlyConnectorWorker,
     )
+
+
+def test_ready_scheduler_selects_layer_window_and_rejects_incompatible_modes():
+    from ucm.integration.vllm.v2.early_adapter import _select_components
+    from ucm.integration.vllm.v2.early_worker import EarlyConnectorWorker
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+    from ucm.integration.vllm.v2.ready_connector import ReadyConnectorScheduler
+
+    scheduler = "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
+    context = SimpleNamespace(
+        launch_config={"enable_early_prefetch": True},
+        use_prefetch=True,
+        use_layerwise=True,
+        spec=SimpleNamespace(groups=(SimpleNamespace(restore_policy=RestorePolicy.FA),)),
+    )
+    assert _select_components(context, scheduler, "fail") == (
+        ReadyConnectorScheduler,
+        EarlyConnectorWorker,
+    )
+    with pytest.raises(ValueError, match="fail policy"):
+        _select_components(context, scheduler, "recompute")
+    context.use_layerwise = False
+    with pytest.raises(ValueError, match="layerwise"):
+        _select_components(context, scheduler, "fail")
+    context.use_prefetch = False
+    with pytest.raises(ValueError, match="early prefetch"):
+        _select_components(context, scheduler, "fail")

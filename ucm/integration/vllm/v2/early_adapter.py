@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 def _select_components(
-    context: UCMRuntimeContext,
+    context: UCMRuntimeContext, scheduler_cls=None, failure_policy: str | None = None
 ) -> tuple[type[UCMConnectorScheduler], type[UCMConnectorWorker]]:
     config = context.launch_config
     store = config.get("store_config", {})
@@ -35,12 +35,23 @@ def _select_components(
     if not isinstance(config.get("use_prefetch", True), bool):
         raise TypeError("use_prefetch must be a boolean")
 
+    if isinstance(scheduler_cls, type):
+        scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+    queued = scheduler_cls == "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
     if not enabled or not context.use_prefetch:
+        if queued:
+            raise ValueError("READY scheduling requires early prefetch")
         return UCMConnectorScheduler, UCMConnectorWorker
 
     layer_window = context.use_layerwise and all(
         group.restore_policy is RestorePolicy.FA for group in context.spec.groups
     )
+    if queued:
+        if not layer_window or failure_policy != "fail":
+            raise ValueError("READY scheduling requires layerwise FA and fail policy")
+        from .ready_connector import ReadyConnectorScheduler
+
+        return ReadyConnectorScheduler, EarlyConnectorWorker
     return EarlyConnectorScheduler, (
         EarlyConnectorWorker if layer_window else EarlyPrefetchWorker
     )
@@ -66,7 +77,9 @@ class UCMConnector(BaseConnector):
         self.context = UCMRuntimeContext.from_vllm_config(
             vllm_config, role, kv_cache_config
         )
-        scheduler_cls, worker_cls = _select_components(self.context)
+        scheduler_cls, worker_cls = _select_components(
+            self.context, vllm_config.scheduler_config.scheduler_cls, policy
+        )
         self.connector_scheduler = None
         self.connector_worker = None
         if role == KVConnectorRole.SCHEDULER:

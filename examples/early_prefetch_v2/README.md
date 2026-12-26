@@ -4,7 +4,7 @@ This extension targets upstream `develop` at `74475e58`. It adds early prefetch,
 
 ## Configuration
 
-Use `ucm.integration.vllm.v2.early_adapter` with connector class `UCMConnector` on all scheduler and worker processes. The upstream `ucm.integration.vllm.v2.ucm_connector` entry point runs stock V2. Keep the default vLLM scheduler.
+Use `ucm.integration.vllm.v2.early_adapter` with connector class `UCMConnector` on all scheduler and worker processes. The upstream `ucm.integration.vllm.v2.ucm_connector` entry point runs stock V2. Keep the default vLLM scheduler for ordinary early prefetch.
 
 Start with [ucm.yaml](ucm.yaml). Its small capacities are for local checks. Choose a new storage directory accessible to all workers, and size the tiers for the model. Use YAML booleans. The following settings apply to the early adapter.
 
@@ -26,6 +26,31 @@ vllm serve "$MODEL" \
 To return to stock V2, select the stock module, remove `enable_early_prefetch` and set the Store pipeline to `Cache|Posix`. Choose `use_prefetch` explicitly. For a complete rollback, stop the service and select the previous checkout and its matching runtime, configuration and cache namespace.
 
 Use V2's `cache_prefetch_window_ratio` and `cache_load_exclusive_buffer_number` to control headroom. V1 broker and layout settings have no mapping here. Prefetch requires a lower tier and a positive native prefetch budget.
+
+### Optional READY scheduling
+
+For a synchronous FCFS engine, add the following flags to the launch command
+above. Enable early prefetch, prefetch and layerwise loading in the YAML.
+Use full attention, complete block hits and the `fail` policy. This mode
+requires fixed decoder prompts and does not support speculative decoding or
+pipeline parallelism.
+
+```sh
+--scheduler-cls ucm.integration.vllm.v2.early_scheduler.EarlyScheduler --no-async-scheduling
+```
+
+The preparation queue retains the frozen HRRN order when capacity reopens.
+The connector bounds reuse to a contiguous prefix and checks whether
+protected requests can complete before granting more space. It rechecks
+local hits at allocation. An outstanding transfer keeps its own completion
+and release obligations even if HBM now covers the request.
+
+New READY requests are inserted using estimated prefill completion steps,
+the current token and sequence budgets, and running work. Existing READY
+requests retain their relative order. Set `early_ready_max_bypasses` to a
+positive integer in the top-level YAML to limit overtakes per request
+(default 8). The engine still decides the actual batch. Remove the scheduler
+flag to return to ordinary early prefetch.
 
 ### Optional HRRN work observation
 

@@ -8,12 +8,12 @@
 
 | Hardware | Engine Image Version | Checkpoint / Quantization |
 | --- | --- | --- |
-| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) / `DeepSeek-V4-Flash-w8a8` |
+| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) / `DeepSeek-V4-Flash-w8a8` |
 | A3 | `vLLM-Ascend 0.34.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) |
 | A5 | `vLLM-Ascend 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) |
 
-<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
+<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
 
 ## 1. Supported Features & Restrictions
 
@@ -35,6 +35,12 @@
 
 </div>
 
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+*TBD — Supported features and restrictions for **A2 / vLLM-Ascend 0.35.0rc1** will be documented here.*
+
+</div>
+
 <div class="ucm-variant" data-device="a3" data-version="0.34.0rc1" markdown>
 
 *TBD — Supported features and restrictions for **A3 / vLLM-Ascend 0.34.0rc1** will be documented here.*
@@ -45,11 +51,15 @@
 
 *TBD — Supported features and restrictions for **A5 / vLLM-Ascend 0.34.0rc1** will be documented here.*
 
+- When a node runs a single DP rank, enable `use_prefetch: true` at the UCM YAML root for better performance; keep the default when a node runs multiple DP ranks.
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
 *TBD — Supported features and restrictions for **A5 / vLLM-Ascend 0.35.0rc1** will be documented here.*
+
+- When a node runs a single DP rank, enable `use_prefetch: true` at the UCM YAML root for better performance; keep the default when a node runs multiple DP ranks.
 
 </div>
 
@@ -230,7 +240,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/share/models/DeepSeek-V4-Flash-0731:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4-Flash-0731:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -271,7 +281,7 @@ docker run --rm -it \
 
 ## 3. Configure UCM
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 Run **inside the container** to create the UCM configuration file for your chosen connector version:
 
@@ -313,6 +323,33 @@ For parameter definitions, see [Configuration Parameters](../../../../reference/
 
 </div>
 
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+Run **inside the container** to create `/workspace/ucm_config_example.yaml` (adjust `posix_capacity_gb` to fit your mounted volume):
+
+```bash
+cat > /workspace/ucm_config_example.yaml <<'EOF'
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 1024
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
+enable_metrics: true
+use_layerwise: false
+EOF
+```
+
+- `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+- `posix_capacity_gb` sets the UCM-visible filesystem capacity (GiB) and should fit inside the mounted volume (for example, `1024` on a 2 TiB volume).
+- `use_layerwise: false` is recommended for DeepSeek V4, and `enable_metrics: true` exposes UCM metrics on `/metrics`.
+
+For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
+
+</div>
+
 <div class="ucm-variant" data-device="a3" markdown>
 
 Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
@@ -338,7 +375,7 @@ For parameter definitions, see [Configuration Parameters](../../../../reference/
 
 </div>
 
-<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
+<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
 
 Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -359,16 +396,11 @@ EOF
 - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
 - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
-
-Create the configuration file inside the container. Adjust `posix_capacity_gb` to fit the available disk space.
+When a node runs a single DP rank, enable `use_prefetch: true` at the YAML root for better performance; keep the default when a node runs multiple DP ranks. 4.2 runs its Prefill instance with a single DP rank, so create the file as follows instead:
 
 ```bash
-cat > /workspace/ucm_config.yaml <<'EOF'
+cat > /workspace/ucm_config_example.yaml <<'EOF'
+use_prefetch: true
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
@@ -379,6 +411,8 @@ ucm_connectors:
       posix_data_trans_concurrency: 32
 EOF
 ```
+
+For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
 </div>
 
@@ -411,7 +445,7 @@ For parameter definitions, see [Configuration Parameters](../../../../reference/
 
 ## 4. Launch the Service
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 ### 4.1 Single Node (W8A8, MTP)
 
@@ -813,6 +847,122 @@ The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeHybridConne
 
 </div>
 
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+### 4.1 Single Node (W8A8, DP2/TP4)
+
+Deploy DeepSeek-V4-Flash on a single Atlas 800 A2 node with DP2/TP4 under vLLM-Ascend 0.35.0rc1.
+
+Run **inside the container**:
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8
+
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export VLLM_SERVER_DEV_MODE=1
+export ENABLE_UCM_PATCH=1
+export VLLM_CPU_AFFINITY=1
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 10045 \
+    --max-model-len 131072 \
+    --max-num-batched-tokens 8192 \
+    --served-model-name dsv4 \
+    --gpu-memory-utilization 0.9 \
+    --data-parallel-size 2 \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 128}' \
+    --quantization ascend \
+    --block-size 128 \
+    --attention_config.indexer_kv_dtype int8 \
+    --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
+
+### 4.2 Single Node (W8A8, TP8)
+
+Run **inside the container**:
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=1200
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --max-model-len 800000 \
+    --max-num-batched-tokens 8192 \
+    --served-model-name dsv4 \
+    --gpu-memory-utilization 0.95 \
+    --max-num-seqs 32 \
+    --data-parallel-size 1 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
+    --quantization ascend \
+    --block-size 128 \
+    --attention_config.indexer_kv_dtype int8 \
+    --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --enable-prefix-caching \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
+
+`--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
+</div>
+
 <div class="ucm-variant" data-device="a3" markdown>
 
 For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html).
@@ -881,6 +1031,8 @@ vllm serve "$MODEL_PATH" \
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
 
+### 4.1 Single Node
+
 For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html).
 
 Run **inside the container**:
@@ -948,6 +1100,8 @@ vllm serve "$MODEL_PATH" \
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
+### 4.1 Single Node
+
 Run the following command in the same container.
 
 ```bash
@@ -965,7 +1119,7 @@ export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1024
 export VLLM_USE_FASTOKENS=1
 
-vllm serve /share/models/DeepSeek-V4-Flash-0731 \
+vllm serve /data/weights/DeepSeek-V4-Flash-0731 \
     --port 8000 \
     --served-model-name dsv4 \
     --data-parallel-size 8 \
@@ -994,11 +1148,232 @@ vllm serve /share/models/DeepSeek-V4-Flash-0731 \
         "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
-                "UCM_CONFIG_FILE":"/workspace/ucm_config.yaml"
+                "UCM_CONFIG_FILE":"/workspace/ucm_config_example.yaml"
         }
     }' \
     2>&1 | tee "$LOG_FILE"
 ```
+
+</div>
+
+<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
+
+### 4.2 Single-Node PD Disaggregation
+
+One 950DT node: Prefill runs DP1/TP1 with PCP4 on NPUs 0-3 and Decode runs DP4/TP1 with PCP1 on NPUs 4-7. Both roles run in the container started in Section 2, in separate terminals, with the same node IP and different DP RPC ports (Prefill `12321`, Decode `12325`). The scripts follow the [official 950DT PD separation example](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html#524-950dt-series-pd-separation-deployment); UCM only adds the `ENABLE_UCM_PATCH` variables and chains `UCMConnector` into the Prefill `kv-transfer-config`.
+
+Save the shared `launch_online_dp.py` launcher from the official example next to the two templates below. Both templates use the in-container checkpoint path `/data/weights/DeepSeek-V4-Flash-0731` and the UCM configuration file `/workspace/ucm_config_example.yaml` from Sections 2 and 3. The Prefill instance is the single-DP role on this node, so create that file with `use_prefetch: true` at the YAML root (Section 3).
+
+**Prefill template** - save as `run_prefill.sh`:
+
+```bash
+#!/usr/bin/env bash
+nic_name="<NIC_NAME>"
+local_ip="<NODE_IP>"
+
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731
+
+export HCCL_IF_IP=$local_ip
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=120
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+export VLLM_USE_FASTOKENS=1
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+
+# With --pcp-size 4, the launcher passes 0,1,2,3 for this Prefill instance.
+export ASCEND_RT_VISIBLE_DEVICES="$1"
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+vllm serve "$MODEL_PATH" \
+    --host "$local_ip" \
+    --port "$2" \
+    --served-model-name dsv4 \
+    --data-parallel-size "$3" \
+    --data-parallel-rank "$4" \
+    --data-parallel-address "$5" \
+    --data-parallel-rpc-port "$6" \
+    --tensor-parallel-size "$7" \
+    --prefill-context-parallel-size "$8" \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 8192 \
+    --max-num-seqs 16 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+    --trust-remote-code \
+    --block-size 32 \
+    --kv-cache-dtype fp8 \
+    --attention_config.indexer_kv_dtype fp8 \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --gpu-memory-utilization 0.9 \
+    --enforce-eager \
+    --additional-config '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
+    --kv-transfer-config '{
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_port": "30000",
+                    "kv_connector_extra_config": {
+                        "prefill": {
+                            "dp_size": 1,
+                            "tp_size": 1
+                        },
+                        "decode": {
+                            "dp_size": 4,
+                            "tp_size": 1
+                        }
+                    }
+                },
+                {
+                    "kv_connector": "UCMConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                    }
+                }
+            ]
+        }
+    }' \
+    2>&1 | tee v4_flash_p.log
+```
+
+**Decode template** - save as `run_decode.sh`:
+
+```bash
+#!/usr/bin/env bash
+nic_name="<NIC_NAME>"
+local_ip="<NODE_IP>"
+
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731
+
+export HCCL_IF_IP=$local_ip
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=120
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export VLLM_USE_FASTOKENS=1
+
+# The Decode group uses NPUs 4-7; each DP rank sees one of those NPUs.
+export ASCEND_RT_VISIBLE_DEVICES="$(( $1 + 4 ))"
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+vllm serve "$MODEL_PATH" \
+    --host "$local_ip" \
+    --served-model-name dsv4 \
+    --port "$2" \
+    --data-parallel-size "$3" \
+    --data-parallel-rank "$4" \
+    --data-parallel-address "$5" \
+    --data-parallel-rpc-port "$6" \
+    --tensor-parallel-size "$7" \
+    --prefill-context-parallel-size "$8" \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 1024 \
+    --max-num-seqs 56 \
+    --async-scheduling \
+    --block-size 32 \
+    --kv-cache-dtype fp8 \
+    --attention_config.indexer_kv_dtype fp8 \
+    --no-enable-prefix-caching \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+    --trust-remote-code \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --gpu-memory-utilization 0.9 \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": "30100",
+        "kv_connector_extra_config": {
+            "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+            },
+            "decode": {
+                "dp_size": 4,
+                "tp_size": 1
+            }
+        }
+    }' \
+    --additional-config '{
+        "ascend_compilation_config": {"enable_npugraph_ex": true,"enable_static_kernel": false},
+        "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"scheduler_config": {"recompute_scheduler_enable": true},"enable_shared_expert_dp": true,"combine_quant_mode": 4
+    }' \
+    2>&1 | tee "v4_flash_d_dp${4}.log"
+```
+
+**Start Decode and Prefill** - run in separate terminals inside the same container, from the directory that holds the launcher and the templates:
+
+```bash
+# Decode (NPUs 4-7)
+python ./launch_online_dp.py --script ./run_decode.sh --dp-size 4 --tp-size 1 --pcp-size 1 --dp-size-local 4 --dp-rank-start 0 --dp-address "<NODE_IP>" --dp-rpc-port 12325 --vllm-start-port 7200
+
+# Prefill (NPUs 0-3)
+python ./launch_online_dp.py --script ./run_prefill.sh --dp-size 1 --tp-size 1 --pcp-size 4 --dp-size-local 1 --dp-rank-start 0 --dp-address "<NODE_IP>" --dp-rpc-port 12321 --vllm-start-port 7100
+```
+
+**PD proxy** - once the Prefill endpoint and all four Decode endpoints are healthy, start the proxy:
+
+```bash
+python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+  --host 0.0.0.0 \
+  --port 1999 \
+  --workers 4 \
+  --prefiller-hosts "<NODE_IP>" \
+  --prefiller-ports 7100 \
+  --decoder-hosts "<NODE_IP>" "<NODE_IP>" "<NODE_IP>" "<NODE_IP>" \
+  --decoder-ports 7200 7201 7202 7203
+```
+
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode script keeps only the Mooncake consumer and does not read UCM storage. Requests go through the proxy at `<NODE_IP>:1999`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
 </div>
 
@@ -1051,7 +1426,7 @@ vllm serve /mnt/model/DeepSeek-V4-Flash-0731 \
 
 ## 5. Call the API
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 Use the endpoint of the deployment mode you started: single-node modes use port 7800; the 2P2D deployment uses the proxy on port 18590.
 
@@ -1076,6 +1451,35 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 ```
 
 Expect HTTP 200, `dsv4` in the model list, and a chat completion response containing the `choices` field.
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+Use the endpoint of the deployment mode you started: 4.1 uses port `10045` and 4.2 uses port `8000`:
+
+```bash
+export SERVICE_URL="http://<HOST>:<PORT>"
+
+curl --fail "$SERVICE_URL/health"
+curl --fail "$SERVICE_URL/v1/models"
+
+curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "dsv4",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain the role of KV cache in large language model inference."
+            }
+        ],
+        "max_completion_tokens": 1024,
+        "temperature": 0
+    }'
+```
+
+Expect HTTP 200, `dsv4` in the model list, and a chat completion response containing the `choices` field. Check UCM cache hits following [Verify External Cache](../../../observability/verify-cache.md).
 
 </div>
 
@@ -1127,6 +1531,8 @@ curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions     -H 'Content-
 
 Expect HTTP 200, `dsv4` in the model list, and a chat completion response containing the `choices` field.
 
+For 4.2 send the same requests to the proxy at `http://127.0.0.1:1999`.
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
@@ -1146,6 +1552,8 @@ curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Expect a response containing `choices`. Follow [Verify external cache](../../../observability/verify-cache.md) to check UCM hits.
+
+For 4.2 send the same requests to the proxy at `http://127.0.0.1:1999`.
 
 </div>
 

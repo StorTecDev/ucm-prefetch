@@ -69,6 +69,7 @@ class UCMConnectorWorker:
     _load_bytes: int | None = None
     _save_bytes: int | None = None
     _load_start: float | None = None
+    _load_end: float | None = None
     _wait_s = 0.0
     _track_span = False
     _track_wait = False
@@ -264,6 +265,7 @@ class UCMConnectorWorker:
         self._step_failed_loads().clear()
         self._sync_loads_finished = False
         self._load_start = None
+        self._load_end = None
         self._wait_s = 0.0
         enabled = self._metrics.enabled if self._metrics is not None else ()
         self._load_bytes = 0 if "load_bytes_total" in enabled else None
@@ -420,36 +422,33 @@ class UCMConnectorWorker:
             except Exception as exc:
                 if self._metrics is not None:
                     self._metrics.record("connector_load_wait_errors_total")
-                log_store_failure(
-                    logger,
-                    exc,
-                    "UCM load wait failed for request %s, job %d, io_job %d, layer %s",
-                    request_metadata.request_id,
-                    task.job_id,
-                    task.io_job_id,
-                    layer_id,
-                    client=self._store_worker,
-                )
-                self._mark_load_failed(request_metadata)
+                request_id = request_metadata.request_id
+                if request_id not in self._step_failed_loads():
+                    log_store_failure(
+                        logger,
+                        exc,
+                        "UCM load wait failed for request %s, job %d, io_job %d, layer %s",
+                        request_id,
+                        task.job_id,
+                        task.io_job_id,
+                        layer_id,
+                        client=self._store_worker,
+                    )
+                    self._mark_load_failed(request_metadata)
             else:
                 if self._load_bytes is not None:
                     self._load_bytes += task.load_bytes
-        # The last wait may run in finish_forward for an unhooked layer.
-        last_wait = not self._layer_load_tasks
-        if not self._track_wait and (not last_wait or self._load_start is None):
+        if not self._track_wait and (
+            self._layer_load_tasks or self._load_start is None
+        ):
             return
         end = time.perf_counter()
         if self._track_wait:
             self._wait_s += end - wait_start
-        if last_wait:
-            if self._load_start is not None:
-                self._metrics.record_duration(
-                    "layerwise_batch_load_span_ms", end - self._load_start
-                )
-            if self._track_wait:
-                self._metrics.record_duration(
-                    "layerwise_batch_load_wait_duration_sum_ms", self._wait_s
-                )
+        # A layer-at-a-time worker can empty the queue between submissions.
+        # Keep the last actual wait timestamp, excluding subsequent compute.
+        if not self._layer_load_tasks:
+            self._load_end = end
 
     @property
     def has_layer_loads(self) -> bool:
@@ -501,6 +500,15 @@ class UCMConnectorWorker:
         if getattr(self, "_sync_loads_finished", False):
             return
         self._drain_load_tasks()
+        if self._load_end is not None:
+            if self._load_start is not None:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_span_ms", self._load_end - self._load_start
+                )
+            if self._track_wait:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_wait_duration_sum_ms", self._wait_s
+                )
         if self._load_bytes:
             self._metrics.record("load_bytes_total", self._load_bytes)
             self._load_bytes = 0
@@ -655,14 +663,21 @@ class UCMConnectorWorker:
         for job_id, dump in tuple(self._async_dumps.items()):
             if any(task.success is None for task in dump.tasks):
                 continue
-            success = not dump.failed and all(task.success for task in dump.tasks)
+            failed_task = None
             for task in dump.tasks:
                 self._release_transfer_event(task)
-                if task.success is False and self._metrics is not None:
-                    self._metrics.record("connector_dump_wait_errors_total")
-            if not success:
-                logger.error("UCM async dump failed for job %d", job_id)
-            self._report_job_result(job_id, success)
+                if task.success is False:
+                    failed_task = task
+                    if self._metrics is not None:
+                        self._metrics.record("connector_dump_wait_errors_total")
+            if failed_task is not None:
+                logger.error(
+                    "UCM async dump failed for job %d, io_job %d, rank %s",
+                    job_id,
+                    failed_task.io_job_id,
+                    self._parallel_rank,
+                )
+            self._report_job_result(job_id, not dump.failed and failed_task is None)
             del self._async_dumps[job_id]
         for job_id, task in tuple(self._prefetch_offload_tasks.items()):
             if task.success is not None:

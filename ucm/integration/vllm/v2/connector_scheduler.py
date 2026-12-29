@@ -309,6 +309,9 @@ class UCMConnectorScheduler:
             request_state.num_tokens,
             num_computed_tokens,
         )
+        self._touch_hit_keys(
+            request_state.chunk_hashes, num_computed_tokens + hit_tokens
+        )
         external_hit_tokens = (
             hit_tokens if hit_tokens > self.load_threshold_tokens else 0
         )
@@ -332,7 +335,7 @@ class UCMConnectorScheduler:
                     )
                     request_state.prefetch_job_id = job_id
                     logger.info(
-                        "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
+                        "UCM request %s prefetch scheduled: job=%d, keys=%d, "
                         "external_hit_tokens=%d",
                         request_id,
                         job_id,
@@ -340,6 +343,13 @@ class UCMConnectorScheduler:
                         external_hit_tokens,
                     )
                     return None, False
+                logger.info(
+                    "UCM request %s prefetch accepted no keys, using demand load "
+                    "(requested_keys=%d, external_hit_tokens=%d)",
+                    request_id,
+                    len(prefetch_keys),
+                    external_hit_tokens,
+                )
         return external_hit_tokens, False
 
     def update_state_after_alloc(
@@ -386,6 +396,30 @@ class UCMConnectorScheduler:
             for group, head, dcp in self.shards_by_policy[policy]
         ]
         return tuple(key for row in zip(*columns) for key in row)
+
+    def _touch_hit_keys(
+        self, chunk_hashes: Sequence[bytes], total_hit_tokens: int
+    ) -> None:
+        if not total_hit_tokens or not chunk_hashes:
+            return
+        hashes = chunk_hashes[: total_hit_tokens // self.spec.chunk_size]
+        if not hashes:
+            return
+        keys: list[bytes] = []
+        for policy in self.shards_by_policy:
+            keys.extend(self._lookup_keys(hashes, policy))
+        if not keys:
+            return
+        try:
+            self._store_scheduler.touch(tuple(keys))
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM hit key hotness update failed",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
 
     def _lookup_boundary_end(
         self, hashes: Sequence[bytes], policy: RestorePolicy, end: int
@@ -597,7 +631,7 @@ class UCMConnectorScheduler:
             log_store_failure(
                 logger,
                 exc,
-                "UCM PrepareOffload failed; will retry later",
+                "UCM PrepareOffload failed, skipping this step",
                 client=self._store_scheduler,
                 level=logging.WARNING,
             )
@@ -689,8 +723,6 @@ class UCMConnectorScheduler:
                 # Every worker claims its subset of this broadcast plan. The
                 # shared source pins stay held until all workers reach terminal IO.
                 self._store_scheduler.finish_offload(prepared_job.ucm_keys, success)
-                if not success:
-                    logger.error("UCM offload job %d failed", job_id)
             del self._pending_jobs[job_id]
             if request_id is not None:
                 request_state = self._request_states[request_id]
@@ -723,7 +755,23 @@ class UCMConnectorScheduler:
             if pending_job is None:
                 continue
             pending_job.completed_ranks.add(job_result.rank)
-            pending_job.failed |= not job_result.success
+            if not job_result.success and not pending_job.failed:
+                pending_job.failed = True
+                if pending_job.operation is JobOperation.PREFETCH:
+                    logger.warning(
+                        "UCM prefetch failed for request %s, job %d, rank %s, keys=%d",
+                        pending_job.request_id,
+                        job_result.job_id,
+                        job_result.rank,
+                        len(pending_job.prepared_job.ucm_keys),
+                    )
+                elif pending_job.operation is JobOperation.OFFLOAD:
+                    logger.error(
+                        "UCM offload failed for job %d, rank %s, keys=%d",
+                        job_result.job_id,
+                        job_result.rank,
+                        len(pending_job.prepared_job.ucm_keys),
+                    )
             # KV derived from a failed load must not be published. Scope this
             # to the saves reported in this step, including other ranks' saves.
             if (
